@@ -103,6 +103,9 @@ class Operation {
 
   Error error() const { return error_; }
   uint32_t chapterCount() const { return chapterCount_; }
+  // 0-based index of the chapter currently being fetched (or chapterCount()
+  // once the chapter pass is over), so the UI can show "chapter N of M".
+  uint32_t currentChapter() const { return chapterIndex_; }
   ProgressStage progressStage() const { return progressStage_; }
   uint32_t progressCompleted() const { return progressCompleted_; }
   uint32_t progressTotal() const { return progressTotal_; }
@@ -151,6 +154,16 @@ class Operation {
     StartThumbnails,
     Complete,
     Invalid,
+  };
+
+  // DNS admission for one image host. Idle starts a lookup, Resolving is the
+  // bounded wait (each step returns immediately so the activity can redraw),
+  // Failed skips every pending image on that host and moves on.
+  enum class HostGate : uint8_t {
+    Idle,
+    Resolving,
+    Ready,
+    Failed,
   };
 
   enum class Phase : uint8_t {
@@ -261,6 +274,12 @@ class Operation {
   static constexpr bool reuseChapterFile(const bool refreshingBook, const bool chapterExists) {
     return !refreshingBook && chapterExists;
   }
+  // A fresh download resumes at the first chapter missing from an interrupted
+  // cache; an explicit refresh of a complete book restarts at the range start.
+  static constexpr uint32_t chapterResumeStart(const bool refreshingBook, const uint32_t first,
+                                               const uint32_t firstPending) {
+    return refreshingBook ? first : firstPending;
+  }
   static constexpr bool imageAttemptPending(const uint8_t attempts) { return attempts < 2; }
   static constexpr bool imageRedirectAllowed(const uint8_t redirects) { return redirects < kMaxImageRedirects; }
   static WeReadProtocol::ImageType selectCoverUrl(const char* detailUrl, const char* shelfUrl, char* output,
@@ -342,6 +361,10 @@ class Operation {
   void advanceShelfCoverItem();
   void skipRemainingShelfCoverItems();
   void logShelfCoverPass(const char* stage) const;
+  bool chapterCached(uint32_t index) const;
+  uint32_t firstPendingChapter(uint32_t first, uint32_t last) const;
+  Event stepImageHostGate();
+  bool skipImageWork(const char* host);
   Error fetchDetailOnce();
   Error fetchBrowseOnce();
   Error fetchCoverSource(CoverWorkResult& result);
@@ -436,6 +459,8 @@ class Operation {
   WeReadBrowse::CacheManifest browseManifest_;
   bool browseCacheActive_ = false;
   char imageHost_[128] = {};
+  HostGate imageHostGate_ = HostGate::Idle;
+  unsigned long imageHostGateStartedAt_ = 0;
   WeReadProtocol::ImageType coverType_ = WeReadProtocol::ImageType::None;
   char cookie_[kCookieSize] = {};
   char url_[kUrlSize] = {};

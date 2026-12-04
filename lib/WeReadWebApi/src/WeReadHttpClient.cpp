@@ -7,6 +7,8 @@
 #include <cctype>
 #include <cstring>
 
+#include <algorithm>
+
 #if defined(FREEINK_NET_WOLFSSL) && !defined(CROSSPOINT_EMULATED)
 #include <strings.h>
 
@@ -21,6 +23,16 @@ bool containsNewline(const char* value) { return value && (strchr(value, '\r') |
 
 bool isAborted(const WeReadHttpClient::RequestOptions& options) {
   return options.shouldAbort && options.shouldAbort(options.abortContext);
+}
+
+// Time left for the request: the per-read timeout, further capped by an
+// absolute deadline when the caller set one. 0 means the budget is spent.
+unsigned long remainingMs(const WeReadHttpClient::RequestOptions& options) {
+  const unsigned long timeout = static_cast<unsigned long>(options.timeoutMs);
+  if (options.deadlineMs == 0) return timeout;
+  const int32_t left = static_cast<int32_t>(options.deadlineMs - millis());
+  if (left <= 0) return 0;
+  return std::min<unsigned long>(timeout, static_cast<unsigned long>(left));
 }
 
 bool copyHttpsUrlParts(const char* url, char* host, const size_t hostSize, const char*& path) {
@@ -128,7 +140,9 @@ bool readLine(freeink::SecureClient& client, uint8_t* buffer, const size_t capac
               const WeReadHttpClient::RequestOptions& options, size_t& length) {
   if (!buffer || capacity < 2) return false;
   length = 0;
-  const unsigned long deadline = millis() + static_cast<unsigned long>(options.timeoutMs);
+  const unsigned long budget = remainingMs(options);
+  if (budget == 0) return false;
+  const unsigned long deadline = millis() + budget;
   while (static_cast<int32_t>(millis() - deadline) < 0) {
     if (isAborted(options)) return false;
     const int value = client.read();
@@ -158,6 +172,7 @@ TransferResult readFixedBody(freeink::SecureClient& client, uint8_t* buffer, con
   unsigned long deadline = millis() + static_cast<unsigned long>(options.timeoutMs);
   while (remaining > 0) {
     if (isAborted(options)) return TransferResult::Aborted;
+    if (remainingMs(options) == 0) return TransferResult::Error;
     const size_t wanted = remaining < bufferSize ? remaining : bufferSize;
     const int count = client.read(buffer, wanted);
     if (count > 0) {
@@ -182,6 +197,7 @@ TransferResult readCloseDelimitedBody(freeink::SecureClient& client, uint8_t* bu
   unsigned long deadline = millis() + static_cast<unsigned long>(options.timeoutMs);
   while (true) {
     if (isAborted(options)) return TransferResult::Aborted;
+    if (remainingMs(options) == 0) return TransferResult::Error;
     const int count = client.read(buffer, bufferSize);
     if (count > 0) {
       if (onData && !onData(buffer, static_cast<size_t>(count))) return TransferResult::Aborted;
@@ -263,7 +279,9 @@ WeReadHttpClient::Result runRequest(const char* url, const WeReadHttpClient::Req
   client.setAbortCallback([&options] { return isAborted(options); });
   if (isAborted(options)) return WeReadHttpClient::Result::Cancelled;
   client.setInsecure();
-  client.setTimeout(static_cast<unsigned long>(options.timeoutMs));
+  const unsigned long connectBudget = remainingMs(options);
+  if (connectBudget == 0) return WeReadHttpClient::Result::NetworkError;
+  client.setTimeout(connectBudget);
   if (!reused && !client.connect(host, HTTPS_PORT)) {
     LOG_ERR("HTTP", "wolfSSL request connect failed");
     cleanupClient(client);
@@ -465,6 +483,8 @@ WeReadHttpClient::Result runRequest(const char* url, const WeReadHttpClient::Req
   }
 
   if (isAborted(options)) return WeReadHttpClient::Result::Cancelled;
+  const int budgetMs = static_cast<int>(std::min<unsigned long>(remainingMs(options), 0x7FFFFFFFUL));
+  if (budgetMs <= 0) return WeReadHttpClient::Result::NetworkError;
 
   if (client && strcmp(sessionHost, host) != 0) {
     LOG_INF("WR", "TLS host switch: %s -> %s", sessionHost, host);
@@ -478,7 +498,7 @@ WeReadHttpClient::Result runRequest(const char* url, const WeReadHttpClient::Req
   const esp_http_client_method_t method = strcmp(options.method, "POST") == 0 ? HTTP_METHOD_POST : HTTP_METHOD_GET;
   if (client) {
     if (esp_http_client_set_url(client, url) != ESP_OK || esp_http_client_set_method(client, method) != ESP_OK ||
-        esp_http_client_set_timeout_ms(client, options.timeoutMs) != ESP_OK ||
+        esp_http_client_set_timeout_ms(client, budgetMs) != ESP_OK ||
         esp_http_client_set_user_data(client, &eventContext) != ESP_OK) {
       LOG_ERR("HTTP", "verified request reuse setup failed");
       cleanupClient(client);
@@ -489,7 +509,7 @@ WeReadHttpClient::Result runRequest(const char* url, const WeReadHttpClient::Req
     config.url = url;
     config.buffer_size = HTTP_RX_BUF;
     config.buffer_size_tx = HTTP_TX_BUF;
-    config.timeout_ms = options.timeoutMs;
+    config.timeout_ms = budgetMs;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.method = method;
     config.keep_alive_enable = false;
@@ -559,6 +579,11 @@ WeReadHttpClient::Result runRequest(const char* url, const WeReadHttpClient::Req
     if (isAborted(options)) {
       cleanupClient(client);
       return WeReadHttpClient::Result::Cancelled;
+    }
+    if (remainingMs(options) == 0) {
+      LOG_ERR("HTTP", "verified request budget expired");
+      cleanupClient(client);
+      return WeReadHttpClient::Result::NetworkError;
     }
     const int got = esp_http_client_read(client, reinterpret_cast<char*>(options.readBuffer),
                                          static_cast<int>(options.readBufferSize));

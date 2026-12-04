@@ -35,6 +35,10 @@ struct RequestOptions {
   const Header* headers = nullptr;
   size_t headerCount = 0;
   int timeoutMs = 60000;
+  // Absolute millis() deadline for the whole request (connect, headers, body).
+  // 0 keeps the per-read timeoutMs behaviour. Image requests use it so one
+  // stalled server cannot stretch a single image past its budget.
+  unsigned long deadlineMs = 0;
   uint8_t* readBuffer = nullptr;
   size_t readBufferSize = 0;
   bool (*acceptStatus)(int) = nullptr;

@@ -724,6 +724,8 @@ void WeReadActivity::startJob(const Job job, const WeReadStore::ShelfRecord* boo
   progressStage_.store(WeReadClient::Operation::ProgressStage::Chapters);
   progressCompleted_.store(0);
   progressTotal_.store(0);
+  progressChapter_.store(0);
+  progressChapterTotal_.store(0);
   postProcessNotice_.store(PostProcessNotice::None);
   postProcessStartedAt_ = 0;
   downloadRenderPending_.store(false);
@@ -904,6 +906,8 @@ void WeReadActivity::updateJobProgress() {
   const auto stage = operation_.progressStage();
   const uint32_t completed = operation_.progressCompleted();
   const uint32_t total = operation_.progressTotal();
+  progressChapter_.store(operation_.currentChapter() + 1);
+  progressChapterTotal_.store(operation_.chapterCount());
   const auto previousStage = progressStage_.exchange(stage);
   const uint32_t previousCompleted = progressCompleted_.exchange(completed);
   const uint32_t previousTotal = progressTotal_.exchange(total);
@@ -2585,10 +2589,19 @@ void WeReadActivity::render(RenderLock&&) {
           }
           break;
         }
-        case WeReadClient::Operation::ProgressStage::Chapters:
+        case WeReadClient::Operation::ProgressStage::Chapters: {
+          const uint32_t chapterTotal = progressChapterTotal_.load();
+          if (chapterTotal > 0) {
+            const uint32_t chapter = std::min(progressChapter_.load(), chapterTotal);
+            snprintf(status, sizeof(status), tr(STR_WEREAD_CHAPTER_PROGRESS_FMT), static_cast<unsigned>(chapter),
+                     static_cast<unsigned>(chapterTotal));
+          }
+          break;
+        }
         case WeReadClient::Operation::ProgressStage::Images: {
           if (total > 0) {
-            snprintf(status, sizeof(status), "%u/%u", static_cast<unsigned>(completed), static_cast<unsigned>(total));
+            snprintf(status, sizeof(status), tr(STR_WEREAD_IMAGE_PROGRESS_FMT), static_cast<unsigned>(completed),
+                     static_cast<unsigned>(total));
           }
           break;
         }

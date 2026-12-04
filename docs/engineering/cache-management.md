@@ -147,6 +147,15 @@ positions. Selected-range replacement retains its existing cache-reset policy.
 A failed download leaves the previous EPUB readable; progress sync reads the
 packaged chapter instead of potentially newer loose chapter files.
 
+Whole-book caching is resumable. A cancelled or interrupted job keeps each
+finished chapter's `.bin`, notes sidecar and image index on SD; the next run
+opens the TOC and starts at the first chapter missing that trio instead of
+scanning/rebuilding from chapter zero. An explicit refresh of a complete EPUB
+still restarts the chapter pass. Images whose request exceeds its wall-clock
+budget, or whose host fails the bounded DNS gate, are recorded as `Skipped` in
+`images.work`: they are omitted from the packaged EPUB without failing the job
+or changing the image policy for the remaining chapters.
+
 **Example** (incrementing section format version):
 ```cpp
 // lib/Epub/Epub/Section.cpp

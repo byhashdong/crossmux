@@ -70,6 +70,8 @@ class WeReadActivity final : public Activity {
   std::atomic<WeReadClient::Operation::ProgressStage> progressStage_{WeReadClient::Operation::ProgressStage::Chapters};
   std::atomic<uint32_t> progressCompleted_{0};
   std::atomic<uint32_t> progressTotal_{0};
+  std::atomic<uint32_t> progressChapter_{0};
+  std::atomic<uint32_t> progressChapterTotal_{0};
   std::atomic<PostProcessNotice> postProcessNotice_{PostProcessNotice::None};
   std::atomic<int> disclaimerActionsY_{-1};
   WeReadClient::Error error_ = WeReadClient::Error::Ok;

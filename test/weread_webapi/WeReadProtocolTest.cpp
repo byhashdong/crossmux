@@ -50,6 +50,9 @@ struct OperationTestPeer {
   static bool reuseChapterFile(const bool refreshingBook, const bool chapterExists) {
     return Operation::reuseChapterFile(refreshingBook, chapterExists);
   }
+  static uint32_t chapterResumeStart(const bool refreshingBook, const uint32_t first, const uint32_t firstPending) {
+    return Operation::chapterResumeStart(refreshingBook, first, firstPending);
+  }
   static bool imageAttemptPending(const uint8_t attempts) { return Operation::imageAttemptPending(attempts); }
   static bool imageRedirectAllowed(const uint8_t redirects) { return Operation::imageRedirectAllowed(redirects); }
   static WeReadProtocol::ImageType selectCoverUrl(const char* detailUrl, const char* shelfUrl, char* output,
@@ -483,6 +486,18 @@ TEST(WeReadClientState, ReusesChaptersOnlyWhenResumingAnInitialDownload) {
   EXPECT_FALSE(reuse(false, false));
   EXPECT_FALSE(reuse(true, true));
   EXPECT_FALSE(reuse(true, false));
+}
+
+TEST(WeReadClientState, ResumesAtFirstPendingChapterUnlessRefreshing) {
+  const auto start = WeReadClient::OperationTestPeer::chapterResumeStart;
+  EXPECT_EQ(start(false, 0, 0), 0u);
+  EXPECT_EQ(start(false, 0, 7), 7u);
+  // Every chapter cached: the pass starts after the last index and jumps to images.
+  EXPECT_EQ(start(false, 0, 42), 42u);
+  EXPECT_EQ(start(false, 10, 12), 12u);
+  // Refreshing a complete book restarts at the range start.
+  EXPECT_EQ(start(true, 0, 7), 0u);
+  EXPECT_EQ(start(true, 10, 12), 10u);
 }
 
 TEST(WeReadClientState, ExposesDetailBeforePendingCover) {

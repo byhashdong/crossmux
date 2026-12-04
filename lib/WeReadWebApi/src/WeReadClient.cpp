@@ -24,6 +24,7 @@
 
 #include "../../../src/util/BookCacheUtils.h"
 #include "../../../src/util/TimeUtils.h"
+#include "WeReadDnsGate.h"
 #include "WeReadProtocol.h"
 #include "WeReadXhtmlCodec.h"
 
@@ -41,6 +42,11 @@ constexpr const char* kUserAgent =
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 "
     "Safari/537.36 Edg/135.0.0.0";
 constexpr int kRequestTimeoutMs = 20000;
+// A cold image host is admitted once per host batch; a name still pending after
+// this budget is skipped instead of paying the SDK's blocking lookup per image.
+constexpr unsigned long kImageHostResolveBudgetMs = 3000;
+// Whole wall-clock budget for one image request (connect + headers + body).
+constexpr unsigned long kImageRequestBudgetMs = 20000;
 constexpr unsigned long kLoginTimeoutMs = 240000;
 constexpr unsigned long kLoginPollMs = 2000;
 constexpr unsigned long kClockSyncTimeoutMs = 12000;
@@ -2028,6 +2034,8 @@ void Operation::reset() {
   browseManifest_ = {};
   browseCacheActive_ = false;
   imageHost_[0] = '\0';
+  imageHostGate_ = HostGate::Idle;
+  imageHostGateStartedAt_ = 0;
   coverType_ = WeReadProtocol::ImageType::None;
   // Shelf sync and download are separate jobs on the same account.
   // startLogin() clears runtime cookies before an account can change.
@@ -3328,6 +3336,7 @@ Error Operation::prepareImageWork(const WeReadStore::WorkCallback callback, void
 
 Error Operation::requestImage(WeReadStore::ImageRecord& image, WeReadStore::ImageWorkState& state, uint8_t& attempts,
                               uint8_t& redirects, const bool trackProgress, WeReadProtocol::ImageType* detectedType) {
+  const unsigned long requestStartedAt = millis();
   const WeReadProtocol::ImageType type = imageTypeFromHref(image.href);
   const std::string destination = bookDir_ + "/" + image.href;
   if (detectedType) *detectedType = WeReadProtocol::ImageType::None;
@@ -3364,6 +3373,10 @@ Error Operation::requestImage(WeReadStore::ImageRecord& image, WeReadStore::Imag
   options.headers = headers;
   options.headerCount = headerCount;
   options.timeoutMs = kRequestTimeoutMs;
+  // Cap connect + headers + body as one wall-clock budget: a server that
+  // trickles bytes must not extend a single image past this, and expiry falls
+  // through to the normal retry/skip path instead of failing the book.
+  options.deadlineMs = requestStartedAt + kImageRequestBudgetMs;
   options.readBuffer = ioBuffer_;
   options.readBufferSize = sizeof(ioBuffer_);
   options.shouldAbort = checkCancellation;
@@ -3561,6 +3574,82 @@ Error Operation::convertCoverSource(bool& converted) {
   return Error::Ok;
 }
 
+bool Operation::chapterCached(const uint32_t index) const {
+  if (!Storage.exists(WeReadStore::chapterPath(bookDir_, index).c_str())) return false;
+  if (!Storage.exists(WeReadStore::notesPath(bookDir_, index).c_str())) return false;
+  HalFile images;
+  uint32_t count = 0;
+  return WeReadStore::openImageIndex(WeReadStore::imageIndexPath(bookDir_, index), images, count);
+}
+
+uint32_t Operation::firstPendingChapter(const uint32_t first, const uint32_t last) const {
+  for (uint32_t index = first; index <= last; ++index) {
+    if (!chapterCached(index)) return index;
+  }
+  // Every chapter is cached: the chapter pass is already complete.
+  return last + 1;
+}
+
+bool Operation::skipImageWork(const char* host) {
+  if (!indexFile_.isOpen()) return false;
+  for (uint32_t i = 0; i < workCount_; ++i) {
+    WeReadStore::ImageWorkRecord record;
+    if (!WeReadStore::readImageWorkRecord(indexFile_, i, record) || !validImageWorkRecord(record)) return false;
+    if (record.state != WeReadStore::ImageWorkState::Pending) continue;
+    if (host) {
+      char recordHost[128];
+      if (!WeReadHttpClient::extractHttpsHost(record.image.url, recordHost, sizeof(recordHost)) ||
+          strcmp(recordHost, host) != 0) {
+        continue;
+      }
+    }
+    record.state = WeReadStore::ImageWorkState::Skipped;
+    if (!WeReadStore::updateImageWorkRecord(indexFile_, workCount_, i, record)) return false;
+    ++workSkipped_;
+    ++progressCompleted_;
+  }
+  return true;
+}
+
+Operation::Event Operation::stepImageHostGate() {
+  if (!imageHost_[0]) return Event::None;
+  if (imageHostGate_ == HostGate::Idle) {
+    imageHostGateStartedAt_ = millis();
+    switch (WeReadDnsGate::begin(imageHost_)) {
+      case WeReadDnsGate::State::Ready:
+        imageHostGate_ = HostGate::Ready;
+        break;
+      case WeReadDnsGate::State::Pending:
+        imageHostGate_ = HostGate::Resolving;
+        break;
+      case WeReadDnsGate::State::Idle:
+      case WeReadDnsGate::State::Unreachable:
+        imageHostGate_ = HostGate::Failed;
+        break;
+    }
+  }
+  if (imageHostGate_ == HostGate::Resolving) {
+    const WeReadDnsGate::State resolved = WeReadDnsGate::poll();
+    if (resolved == WeReadDnsGate::State::Pending) {
+      // Poll and return: the activity redraws between polls instead of blocking.
+      if (millis() - imageHostGateStartedAt_ < kImageHostResolveBudgetMs) return Event::None;
+      imageHostGate_ = HostGate::Failed;
+    } else {
+      imageHostGate_ = resolved == WeReadDnsGate::State::Ready ? HostGate::Ready : HostGate::Failed;
+    }
+  }
+  if (imageHostGate_ != HostGate::Failed) return Event::None;
+  // The SDK's blocking lookup would stall this task for minutes on this name.
+  // Mark every pending image on the host skipped once and continue the job.
+  LOG_INF("WR", "image host skipped: host=%s elapsed=%lu", imageHost_, millis() - imageHostGateStartedAt_);
+  if (!skipImageWork(imageHost_)) return fail(Error::SdCard);
+  imageHost_[0] = '\0';
+  workCursor_ = 0;
+  imageHostGate_ = HostGate::Idle;
+  imageHostGateStartedAt_ = 0;
+  return Event::None;
+}
+
 Operation::Event Operation::downloadNextImage() {
   WeReadStore::ImageWorkRecord selected;
   uint32_t selectedIndex = 0;
@@ -3578,9 +3667,19 @@ Operation::Event Operation::downloadNextImage() {
         return fail(Error::Integrity);
       }
       workCursor_ = 0;
+      imageHostGate_ = HostGate::Idle;
+      imageHostGateStartedAt_ = 0;
       LOG_INF("WR", "image host batch: host=%s", imageHost_);
       break;
     }
+  }
+
+  if (imageHost_[0]) {
+    const Event gateEvent = stepImageHostGate();
+    if (gateEvent != Event::None) return gateEvent;
+    // Pending or skipped: return so the activity keeps redrawing; only a Ready
+    // host proceeds to the request.
+    if (!imageHost_[0] || imageHostGate_ != HostGate::Ready) return Event::None;
   }
 
   while (imageHost_[0] && workCursor_ < workCount_) {
@@ -3627,6 +3726,9 @@ Operation::Event Operation::downloadNextImage() {
             static_cast<unsigned>(bookSession_.reusedRequests()));
     bookSession_.reset();
     indexFile_.close();
+    imageHost_[0] = '\0';
+    imageHostGate_ = HostGate::Idle;
+    imageHostGateStartedAt_ = 0;
     progressStage_ = ProgressStage::Packaging;
     progressCompleted_ = 0;
     progressTotal_ = 0;
@@ -3635,6 +3737,8 @@ Operation::Event Operation::downloadNextImage() {
   }
 
   imageHost_[0] = '\0';
+  imageHostGate_ = HostGate::Idle;
+  imageHostGateStartedAt_ = 0;
   workCursor_ = 0;
   return Event::None;
 }
@@ -4107,7 +4211,7 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       return Event::Complete;
     }
 
-    case Phase::OpenToc:
+    case Phase::OpenToc: {
       guardBookSession("toc");
       if (indexFile_.isOpen()) indexFile_.close();
       if (!WeReadStore::openToc(tocPath_, indexFile_, chapterCount_) || chapterCount_ == 0) {
@@ -4115,9 +4219,14 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       }
       firstChapterIndex_ = 0;
       lastChapterIndex_ = chapterCount_ - 1;
-      chapterIndex_ = firstChapterIndex_;
+      // An interrupted cache keeps its finished chapters on SD; continue at the
+      // first missing one. A refresh of a complete book still restarts at zero.
+      const bool refreshingBook = Storage.exists(outputPath_.c_str());
+      uint32_t firstPending = firstChapterIndex_;
+      if (!refreshingBook) firstPending = firstPendingChapter(firstChapterIndex_, lastChapterIndex_);
+      chapterIndex_ = chapterResumeStart(refreshingBook, firstChapterIndex_, firstPending);
       progressStage_ = ProgressStage::Chapters;
-      progressCompleted_ = 0;
+      progressCompleted_ = chapterIndex_ - firstChapterIndex_;
       progressTotal_ = chapterRangeCount(firstChapterIndex_, lastChapterIndex_, chapterCount_);
       psvts_[0] = '\0';
       logMemory("toc parsed");
@@ -4131,6 +4240,7 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
           phase_ = Phase::AwaitChapterRange;
           return Event::ChapterRangeReady;
       }
+    }
 
     case Phase::LoadChapter: {
       if (chapterIndex_ > lastChapterIndex_) {
@@ -4143,12 +4253,7 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       }
       if (!WeReadStore::readTocRecord(indexFile_, chapterIndex_, chapter_)) return fail(Error::SdCard);
       chapterResponseAttempts_ = 0;
-      HalFile imageIndex;
-      uint32_t imageCount = 0;
-      if (reuseChapterFile(Storage.exists(outputPath_.c_str()),
-                           Storage.exists(WeReadStore::chapterPath(bookDir_, chapterIndex_).c_str())) &&
-          Storage.exists(WeReadStore::notesPath(bookDir_, chapterIndex_).c_str()) &&
-          WeReadStore::openImageIndex(WeReadStore::imageIndexPath(bookDir_, chapterIndex_), imageIndex, imageCount)) {
+      if (reuseChapterFile(Storage.exists(outputPath_.c_str()), chapterCached(chapterIndex_))) {
         phase_ = Phase::AdvanceChapter;
         return Event::None;
       }

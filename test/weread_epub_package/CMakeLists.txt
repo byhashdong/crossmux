@@ -34,3 +34,7 @@ gtest_discover_tests(WeReadEpubPackageTest PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME WeReadCacheAndSyncTest
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cache_and_sync.py ${CMAKE_CXX_COMPILER}
 )
+add_test(NAME WeReadCacheProgressTest
+  COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/scripts/tests/test_weread_cache_progress.py
+  WORKING_DIRECTORY ${REPO_ROOT}/scripts/tests
+)

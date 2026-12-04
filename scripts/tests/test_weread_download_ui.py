@@ -37,6 +37,8 @@ using Stage = WeReadClient::Operation::ProgressStage;
 enum class StrId {
   STR_WEREAD_CACHING_CHAPTERS, STR_WEREAD_PREPARING_RESOURCES,
   STR_WEREAD_DOWNLOADING_IMAGES, STR_WEREAD_PACKAGING_BOOK,
+  STR_WEREAD_DOWNLOAD_STAGE_FMT, STR_WEREAD_CHAPTER_PROGRESS_FMT,
+  STR_WEREAD_IMAGE_PROGRESS_FMT,
   STR_WEREAD_POST_PROCESS_WAIT_LINE_2, STR_WEREAD_POST_PROCESS_LONG_WAIT_LINE_1,
   STR_WEREAD_POST_PROCESS_LONG_WAIT_LINE_2, STR_WEREAD_POST_PROCESS_LONG_WAIT_LINE_3,
   STR_WEREAD_POST_PROCESS_LONG_WAIT_LINE_4
@@ -79,12 +81,20 @@ void drawCenteredText(GfxRenderer&, const Rect&, int, int, const char* text, boo
 }
 }
 struct { const char* get(StrId) { ++extraReads; return "label"; } } I18N;
-#define tr(key) "Stage %u/%u: %s"
+const char* trFn(StrId key) {
+  switch (key) {
+    case StrId::STR_WEREAD_CHAPTER_PROGRESS_FMT: return "Chapter %u/%u";
+    case StrId::STR_WEREAD_IMAGE_PROGRESS_FMT: return "Image %u/%u";
+    default: return "Stage %u/%u: %s";
+  }
+}
+#define tr(key) trFn(StrId::key)
 GfxRenderer renderer;
 Rect content{0, 0, 480, 700};
 WeReadStore::ShelfRecord pendingBook_;
 std::atomic<Stage> progressStage_{Stage::Chapters};
 std::atomic<uint32_t> progressCompleted_{1}, progressTotal_{10};
+std::atomic<uint32_t> progressChapter_{2}, progressChapterTotal_{10};
 std::atomic<PostProcessNotice> postProcessNotice_{PostProcessNotice::None};
 '''
         wrapper = r'''
@@ -127,10 +137,14 @@ int main() {
         assert(shownTotal == 0 && shownStatus.empty());
         assert(shownLineCount == (notice == PostProcessNotice::LongWait ? 4 : 1));
         if (shownLineCount == 1) assert(shownLines[0] == StrId::STR_WEREAD_POST_PROCESS_WAIT_LINE_2);
-      } else assert(shownTotal == 10 && shownStatus == "1/10" && shownLineCount == 0);
+      } else {
+        assert(shownTotal == 10 && shownLineCount == 0);
+        assert(shownStatus == (stage == Stage::Chapters ? "Chapter 2/10" : "Image 1/10"));
+      }
     }
   }
-  progressStage_ = Stage::Chapters; progressTotal_ = 0; renderDownload();
+  progressStage_ = Stage::Chapters; progressTotal_ = 0;
+  progressChapter_ = 0; progressChapterTotal_ = 0; renderDownload();
   assert(shownTotal == 0 && shownStatus.empty() && shownLineCount == 0);
   drawTruncatedProgressTitle(renderer, content, 0, nullptr); assert(shownTitle.empty());
   drawTruncatedProgressTitle(renderer, content, 0, "short"); assert(shownTitle == "short");
