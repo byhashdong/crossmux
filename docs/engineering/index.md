@@ -18,6 +18,7 @@ that matches your task — don't load everything at once.
 | [testing-and-debugging.md](testing-and-debugging.md) | Building, monitoring, debugging crashes, verifying changes, or reading CI workflows. |
 | [c3-bluetooth.md](c3-bluetooth.md) | Reviewing the C3 BLE profile, reader lifecycle, paged font indexes, build isolation, or X4 validation limits. |
 | [git-workflow.md](git-workflow.md) | Any git operation: detecting repo context, branching, commit format, or deciding whether to commit. |
+| [reader-latency-optimization.md](reader-latency-optimization.md) | Reader latency evidence, target-first pagination, bounded background work, Plus cache admission and physical acceptance. |
 | [cache-management.md](cache-management.md) | Changing a cache binary layout, invalidating caches, or bumping a format version. (Byte-level formats: [../file-formats.md](../file-formats.md).) |
 | [sd-card-font-cache.md](sd-card-font-cache.md) | Reviewing the SD-card reader-font cache, its inactive-OTA-slot backend, rollback boundary, commit protocol, SD fallback, progress UI, or performance logs. |
 | [chinese-build.md](chinese-build.md) | Working on unified-firmware content profiles or embedded CJK fonts. |
