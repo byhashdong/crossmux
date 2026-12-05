@@ -287,3 +287,47 @@ render acceleration. Image pages still require around4-5s. Minimum sampled
 internal free was25,860bytes with no fatal marker in this short session;
 long-run memory/stress acceptance remains pending. Local complete evidence:
 `build/reader-latency-stage2/device-test/TEST-REPORT.md`.
+
+## Stage 3: Plus next-page JPEG/PNG cache preparation
+
+Status: isolated/combined host tests and independent review passed; integrated
+`develop` firmware build and physical acceptance pending.
+
+The Plus uses ActivityManager's existing render task idle hook once after
+400 ms. It prepares only cold images of the next laid-out page in the current
+completed section. A building section, stale render identity, overlay, pending
+activity switch, font prompt or cancelled generation skips optional work.
+The identity includes section/render generation, page, font/layout and drawing
+settings. Main input snapshots cancel Plus idle work before any handler can
+wait for RenderLock. There is no new task or whole-chapter queue.
+
+One lazily allocated PSRAM-only frame backup (103,968 bytes on this panel)
+preserves the live framebuffer during the existing decoder scratch loan. It
+is reused and released on reader exit; there is no internal-RAM fallback or
+text-plane allocation. A runtime-sized frame cannot fit on the task stack.
+Internal free/largest-block and PSRAM reserves are checked before page load,
+after its retained allocations, and after backup allocation. Failure after
+allocation releases the optional backup. Memory pressure skips predecode.
+PNG input buffers retain their existing bounded/fallible PSRAM policy.
+
+Only JPEG/PNG decoders currently implement cache-only output and cooperative
+cancellation. Cold GIF/unsupported pages are rejected before extraction or
+framebuffer loans, including mixed supported/unsupported pages. The shared
+`warmImages` guard also prevents those formats entering other idle callers;
+foreground GIF rendering is unchanged. This restriction and post-load reserve
+checks were added after independent review found the unsafe paths.
+
+The normal foreground image path consumes the resulting `.pxc` cache. Display
+quality and grayscale waveform are unchanged; pixel caches are not full-page
+render caches. Success/failure/cancellation restores the frame/mode after the
+loan ends, releases transient image pixels and removes interrupted cache output
+through existing decoder cleanup. No TTF working-set clear is added.
+
+Verification: Plus production-method tests (2), Pico cache tests (5), image
+PSRAM I/O test and bundled parser/upstream tests (209) passed. New cases cover
+unsupported formats and heap loss inside page loading/backup allocation.
+Pinned production PNG/JPEG callback cancellation passed. Full physical PNG,
+JPEG, mixed-page cancellation, optical quality, latency and memory measurements
+remain pending; the upstream image PR remains Draft. A single early idle
+attempt may skip an unfinished section; later foreground renders provide the
+next opportunity. No hard cancellation or page-turn time is promised.
