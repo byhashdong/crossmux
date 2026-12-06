@@ -71,13 +71,16 @@ refreshes on the splash screen, Home, menu navigation, and wake from sleep.
 
 The Plus default sleep screen displays only “One more page, another world.”,
 with a handwritten “Terry” bitmap signature beneath it. The slogan uses the
-existing UI font; both elements are centered using dynamic screen metrics. The English wording is intentional in both
+existing UI font; both elements are centered using dynamic screen metrics.
+The English wording is intentional in both
 English and Simplified Chinese. Light/dark polarity settings still apply;
 custom images, covers, overlays and Quick Resume retain their own rendering paths.
 The direct light/dark Plus default submits one full refresh transaction, whose
 driver clears the panel before drawing the final frame. This removes the separate
 entering-sleep popup and white-frame refresh; the full waveform can still visibly
-flash within that transaction. Other sleep modes retain their refresh paths.
+flash within that transaction. The driver skips its shutdown redraw only when
+a plain clean frame has already succeeded and no resync is pending. Other
+sleep modes retain their cleanup paths.
 The shared default splash remains unchanged on other devices.
 
 ### BOOX Picco development target
