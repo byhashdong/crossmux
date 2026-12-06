@@ -345,3 +345,5 @@ add_test(NAME CppcheckDependency COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/scri
 add_test(NAME SleepScreenPickerOrder COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_sleep_screen_picker_order.py)
 add_test(NAME MetalioEInk4Plus COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${REPO_ROOT}/scripts/tests -p test_metalio_eink4_plus.py)
 add_test(NAME HalSha256 COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/test/test_hal_sha256.py)
+
+add_test(NAME SleepRefreshOwnership COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/test/test_sleep_refresh.py)

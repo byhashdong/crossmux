@@ -39,6 +39,9 @@ class UITheme {
                                       int maxLines, bool black = true,
                                       EpdFontFamily::Style style = EpdFontFamily::REGULAR,
                                       TextVerticalAlignment verticalAlignment = TextVerticalAlignment::CENTER);
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  static void drawSleepSlogan(const GfxRenderer& renderer, const char* text);
+#endif
   static bool supportsCoverGrid();
   static bool hasCoverGridHome();
   static void drawCoverGridHome(CoverGridHomeUi& home);

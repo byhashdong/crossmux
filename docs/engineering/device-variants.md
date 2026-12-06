@@ -69,6 +69,17 @@ refreshes on the splash screen, Home, menu navigation, and wake from sleep.
 
 [Metalio E-Ink4 Plus](metalio-eink4-plus.md) is ESP32-S31 (RISC-V), a separate MCU family and firmware image. It uses Arduino-ESP32 4 / ESP-IDF 6.1 in an isolated PlatformIO package directory. Its 1216×684 geometry, high-density UI and native sixteen-level API match Read Pico at the application boundary; its 8-bit LCD bus, TPS65185 power, FT6336U input and shutdown sequence remain board-owned. The official image is Nightly-only.
 
+The Plus default sleep screen displays only “One more page, another world.”,
+with a handwritten “Terry” bitmap signature beneath it. The slogan uses the
+existing UI font; both elements are centered using dynamic screen metrics. The English wording is intentional in both
+English and Simplified Chinese. Light/dark polarity settings still apply;
+custom images, covers, overlays and Quick Resume retain their own rendering paths.
+The direct light/dark Plus default submits one full refresh transaction, whose
+driver clears the panel before drawing the final frame. This removes the separate
+entering-sleep popup and white-frame refresh; the full waveform can still visibly
+flash within that transaction. Other sleep modes retain their refresh paths.
+The shared default splash remains unchanged on other devices.
+
 ### BOOX Picco development target
 
 `picco` is a separate ESP32-S3 development environment, outside CrossMux's

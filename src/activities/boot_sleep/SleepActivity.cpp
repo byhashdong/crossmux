@@ -638,6 +638,15 @@ void SleepActivity::onEnter() {
     return renderTransparentCustomSleepScreen();
   }
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // The Plus FULL transaction already clears before drawing from white. Submit
+  // the final text frame once instead of a popup, white wash and final frame.
+  if (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::DARK ||
+      sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) {
+    return renderDefaultSleepScreen();
+  }
+#endif
+
   {
     const GfxRenderer::PixelScope themed(renderer, GfxRenderer::PixelSpace::Theme);
     if (APP_STATE.lastSleepFromReader) ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
@@ -716,19 +725,26 @@ void SleepActivity::renderCustomSleepScreen() const {
   renderDefaultSleepScreen();
 }
 
-// Sleep screens paint with a single HALF refresh (stock parity): the OEM X4
-// firmware's only clean refresh in normal operation is the single-pass 0xD7
-// sequence, used once for the sleep image. It never runs the multi-flash GC
-// waveform (0xF7) that FULL_REFRESH selects (#2471's blinking complaint).
+// Plus submits the final frame with FULL: its driver clears then draws from
+// white in that transaction. Other boards retain their existing sleep waveform.
 void SleepActivity::renderDefaultSleepScreen() const {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+  UITheme::drawSleepSlogan(renderer, tr(STR_SLEEP_SLOGAN));
+#else
   GUI.drawSplash(renderer, tr(STR_SLEEPING));
+#endif
 
   // Make sleep screen dark unless light is selected in settings
   if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) {
     renderer.invertScreen();
   }
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  renderer.displayBuffer(HalDisplay::FULL_REFRESH);
+#else
   renderer.displayBuffer(kSleepClean);
+#endif
 }
 
 void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground,

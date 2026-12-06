@@ -11,6 +11,10 @@
 #include <algorithm>
 #include <memory>
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include "images/TerrySignature.h"
+#endif
+
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
 #include "SdCardFontSystem.h"
@@ -300,6 +304,32 @@ void UITheme::drawCenteredText(const GfxRenderer& renderer, Rect screen, int fon
   const int x = screen.x + (screen.width - renderer.getTextWidth(fontId, text, style)) / 2;
   renderer.drawText(fontId, x, y, text, black, style);
 }
+
+// Plus default: reuse the registered UI font and the existing framebuffer.
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+void UITheme::drawSleepSlogan(const GfxRenderer& renderer, const char* text) {
+  const GfxRenderer::PixelScope physical(renderer);
+  renderer.clearScreen();
+  const Rect safe = getContentArea(renderer);
+  const int lineHeight = renderer.getLineHeight(UI_12_FONT_ID);
+  const int signatureHeight = TERRY_SIGNATURE_HEIGHT;
+  const int gap = renderer.getLineHeight(UI_10_FONT_ID) / 2;
+  const int textTop = safe.y + (safe.height - lineHeight - gap - signatureHeight) / 2;
+  drawCenteredText(renderer, safe, UI_12_FONT_ID, textTop, text);
+  const int signatureX = safe.x + (safe.width - TERRY_SIGNATURE_WIDTH) / 2;
+  const int signatureY = textTop + lineHeight + gap;
+  // The legacy bitmap blit does not rotate rectangular bitmap pixels. Plot ink
+  // through drawPixel so the signature follows the logical text orientation.
+  constexpr int rowBytes = TERRY_SIGNATURE_WIDTH / 8;
+  for (int y = 0; y < TERRY_SIGNATURE_HEIGHT; ++y) {
+    for (int x = 0; x < TERRY_SIGNATURE_WIDTH; ++x) {
+      if ((TerrySignature[y * rowBytes + x / 8] & (0x80 >> (x % 8))) == 0)
+        renderer.drawPixel(signatureX + x, signatureY + y, true);
+    }
+  }
+}
+
+#endif
 
 void UITheme::drawCenteredWrappedText(const GfxRenderer& renderer, Rect bounds, int fontId, const char* text,
                                       int maxLines, bool black, EpdFontFamily::Style style,
