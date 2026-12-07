@@ -1,0 +1,50 @@
+{
+  "01-open-margin": [
+    {
+      "text": "One more page,",
+      "baseline": 494,
+      "size": 52,
+      "bbox": [
+        104,
+        456,
+        494,
+        507
+      ]
+    },
+    {
+      "text": "another world.",
+      "baseline": 570,
+      "size": 52,
+      "bbox": [
+        104,
+        530,
+        474,
+        571
+      ]
+    }
+  ],
+  "02-quiet-center": [
+    {
+      "text": "One more page,",
+      "baseline": 512,
+      "size": 42,
+      "bbox": [
+        182,
+        481,
+        503,
+        523
+      ]
+    },
+    {
+      "text": "another world.",
+      "baseline": 578,
+      "size": 42,
+      "bbox": [
+        196,
+        546,
+        487,
+        579
+      ]
+    }
+  ]
+}
