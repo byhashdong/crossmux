@@ -16,7 +16,7 @@ gfx_source = (ROOT / 'lib/GfxRenderer/GfxRenderer.cpp').read_text()
 rotation_start = gfx_source.index('static inline void rotateCoordinates(')
 rotation_end = gfx_source.index('\n}\n', rotation_start) + 2
 rotation_method = gfx_source[rotation_start:rotation_end]
-code = r''' 
+code = r'''
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
