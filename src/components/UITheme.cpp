@@ -9,9 +9,11 @@
 #include <builtinFonts/all.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include "images/OpenMarginSleepCover.h"
 #include "images/TerrySignature.h"
 #endif
 
@@ -305,12 +307,31 @@ void UITheme::drawCenteredText(const GfxRenderer& renderer, Rect screen, int fon
   renderer.drawText(fontId, x, y, text, black, style);
 }
 
-// Plus default: reuse the registered UI font and the existing framebuffer.
+// Plus default: fixed approved artwork uses only the existing framebuffer.
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
 void UITheme::drawSleepSlogan(const GfxRenderer& renderer, const char* text) {
   const GfxRenderer::PixelScope physical(renderer);
   renderer.clearScreen();
   const Rect safe = getContentArea(renderer);
+  // Keep the localization contract: use the baked English artwork only while
+  // tr(STR_SLEEP_SLOGAN) still supplies its exact approved copy. Other copy
+  // continues through the registered live font below.
+  if (text && std::strcmp(text, "One more page, another world.") == 0 && safe.width >= OPEN_MARGIN_WIDTH &&
+      safe.height >= OPEN_MARGIN_HEIGHT) {
+    // Native approved safe area is 680 x 1202; origin is (102, 410)
+    // relative to it. Scale the margins, never the typography/signature pixels.
+    const int left = std::min((safe.width * 15 + 50) / 100, safe.width - OPEN_MARGIN_WIDTH);
+    const int top = std::min((safe.height * 410 + 601) / 1202, safe.height - OPEN_MARGIN_HEIGHT);
+    constexpr int rowBytes = OPEN_MARGIN_WIDTH / 8;
+    for (int y = 0; y < OPEN_MARGIN_HEIGHT; ++y) {
+      for (int x = 0; x < OPEN_MARGIN_WIDTH; ++x) {
+        if ((OpenMarginSleepCover[y * rowBytes + x / 8] & (0x80 >> (x % 8))) == 0)
+          renderer.drawPixel(safe.x + left + x, safe.y + top + y, true);
+      }
+    }
+    return;
+  }
+  if (!text || safe.width <= 0 || safe.height <= 0) return;
   const int lineHeight = renderer.getLineHeight(UI_12_FONT_ID);
   const int signatureHeight = TERRY_SIGNATURE_HEIGHT;
   const int gap = renderer.getLineHeight(UI_10_FONT_ID) / 2;
@@ -323,8 +344,11 @@ void UITheme::drawSleepSlogan(const GfxRenderer& renderer, const char* text) {
   constexpr int rowBytes = TERRY_SIGNATURE_WIDTH / 8;
   for (int y = 0; y < TERRY_SIGNATURE_HEIGHT; ++y) {
     for (int x = 0; x < TERRY_SIGNATURE_WIDTH; ++x) {
-      if ((TerrySignature[y * rowBytes + x / 8] & (0x80 >> (x % 8))) == 0)
-        renderer.drawPixel(signatureX + x, signatureY + y, true);
+      const int px = signatureX + x;
+      const int py = signatureY + y;
+      if (px >= safe.x && px < safe.x + safe.width && py >= safe.y && py < safe.y + safe.height &&
+          (TerrySignature[y * rowBytes + x / 8] & (0x80 >> (x % 8))) == 0)
+        renderer.drawPixel(px, py, true);
     }
   }
 }
