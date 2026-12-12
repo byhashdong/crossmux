@@ -576,6 +576,36 @@ bool readTocRecord(HalFile& file, const uint32_t index, TocRecord& record) {
   return readRecord(file, index, sizeof(record), &record);
 }
 
+bool reconcileChapterCache(const std::string& bookDir, const std::string& oldToc, const std::string& newToc,
+                           bool (*cancelled)(void*), void* context) {
+  HalFile previous;
+  HalFile incoming;
+  uint32_t previousCount = 0;
+  uint32_t incomingCount = 0;
+  const bool previousValid = openToc(oldToc, previous, previousCount);
+  if (!openToc(newToc, incoming, incomingCount)) return false;
+  // Two fixed records (536 bytes), independent of TOC size. Keep this off the
+  // shared network task's small stack; allocate once for the entire comparison.
+  auto records = makeUniqueNoThrow<TocRecord[]>(2);
+  if (!records) {
+    LOG_ERR("WR", "OOM: TOC comparison (%zu bytes)", 2 * sizeof(TocRecord));
+    return false;
+  }
+  for (uint32_t index = 0; index < incomingCount; ++index) {
+    if (cancelled && cancelled(context)) return false;
+    if (!readTocRecord(incoming, index, records[1])) return false;
+    const bool same = previousValid && index < previousCount && readTocRecord(previous, index, records[0]) &&
+                      memcmp(&records[0], &records[1], sizeof(TocRecord)) == 0;
+    if (same) continue;
+    // Do this BEFORE replacing the TOC: interruption can only discard reusable
+    // work, never associate an old chapter with a new UID or positional link.
+    for (const auto& path : {chapterPath(bookDir, index), notesPath(bookDir, index), imageIndexPath(bookDir, index)}) {
+      if (Storage.exists(path.c_str()) && !Storage.remove(path.c_str())) return false;
+    }
+  }
+  return true;
+}
+
 bool readImageRecord(HalFile& file, const uint32_t index, ImageRecord& record) {
   return readRecord(file, index, sizeof(record), &record);
 }

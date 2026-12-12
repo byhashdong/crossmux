@@ -1697,3 +1697,51 @@ TEST_F(WeReadStoreTest, BrowseParserCapsTheFinalReviewPageAtTenRecords) {
 }
 
 }  // namespace
+
+TEST_F(WeReadStoreTest, RefreshReconcilesExistingPositionalCacheBeforePublishingToc) {
+  const std::string dir = WeReadStore::bookDirectory("refresh");
+  ASSERT_TRUE(Storage.ensureDirectoryExists(dir.c_str()));
+  const std::string oldPath = dir + "/toc.bin";
+  const std::string nextPath = oldPath + ".next";
+  auto writeToc = [&](const std::string& path, const std::vector<unsigned>& uids) {
+    WeReadStore::IndexWriter writer;
+    EXPECT_TRUE(writer.begin(path, WeReadStore::kTocMagic, sizeof(WeReadStore::TocRecord)));
+    for (unsigned uid : uids) {
+      WeReadStore::TocRecord record{};
+      snprintf(record.chapterUid, sizeof(record.chapterUid), "%u", uid);
+      record.wordCount = uid;
+      EXPECT_TRUE(writer.append(&record));
+    }
+    EXPECT_TRUE(writer.finish());
+  };
+  auto cache = [&](unsigned index) {
+    for (const auto& path : {WeReadStore::chapterPath(dir, index), WeReadStore::notesPath(dir, index),
+                             WeReadStore::imageIndexPath(dir, index)}) {
+      std::filesystem::create_directories(hostPath(path.c_str()).parent_path());
+      std::ofstream(hostPath(path.c_str())) << "cached";
+    }
+  };
+  writeToc(oldPath, {1, 2, 3});
+  writeToc(nextPath, {1, 3, 2, 4});
+  for (unsigned i = 0; i < 4; ++i) cache(i);
+  std::ofstream(hostPath((dir + "/existing.epub").c_str())) << "complete EPUB";
+  EXPECT_TRUE(WeReadStore::reconcileChapterCache(dir, oldPath, nextPath));
+  EXPECT_TRUE(Storage.exists(WeReadStore::chapterPath(dir, 0).c_str()));
+  for (unsigned i : {1u, 2u, 3u}) {
+    EXPECT_FALSE(Storage.exists(WeReadStore::chapterPath(dir, i).c_str()));
+    EXPECT_FALSE(Storage.exists(WeReadStore::notesPath(dir, i).c_str()));
+    EXPECT_FALSE(Storage.exists(WeReadStore::imageIndexPath(dir, i).c_str()));
+  }
+  EXPECT_EQ(readText(dir + "/existing.epub"), "complete EPUB");
+  // A failed/interrupted comparison never publishes its incoming TOC.
+  EXPECT_FALSE(WeReadStore::reconcileChapterCache(dir, oldPath, nextPath, [](void*) { return true; }));
+  HalFile old;
+  uint32_t count = 0;
+  EXPECT_TRUE(WeReadStore::openToc(oldPath, old, count));
+  EXPECT_EQ(count, 3u);
+  // No valid previous identity is conservative, even with loose cached files.
+  old.close();
+  std::ofstream(hostPath(oldPath.c_str())) << "broken";
+  EXPECT_TRUE(WeReadStore::reconcileChapterCache(dir, oldPath, nextPath));
+  EXPECT_FALSE(Storage.exists(WeReadStore::chapterPath(dir, 0).c_str()));
+}

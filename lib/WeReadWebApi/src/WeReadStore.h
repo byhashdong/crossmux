@@ -191,6 +191,9 @@ bool openImageWorkIndex(const std::string& path, HalFile& file, uint32_t& count)
 bool openImageWorkIndexForUpdate(const std::string& path, HalFile& file, uint32_t& count);
 bool readShelfRecord(HalFile& file, uint32_t index, ShelfRecord& record);
 bool readTocRecord(HalFile& file, uint32_t index, TocRecord& record);
+// Invalidate positional caches before publishing a replacement TOC. Constant RAM.
+bool reconcileChapterCache(const std::string& bookDir, const std::string& oldToc, const std::string& newToc,
+                           bool (*cancelled)(void*) = nullptr, void* context = nullptr);
 bool readImageRecord(HalFile& file, uint32_t index, ImageRecord& record);
 bool readImageWorkRecord(HalFile& file, uint32_t index, ImageWorkRecord& record);
 bool updateImageWorkRecord(HalFile& file, uint32_t count, uint32_t index, const ImageWorkRecord& record);

@@ -172,6 +172,50 @@ int main() {
 '''
         run(program)
 
+    def test_truncated_chapter_and_notes_are_not_reused(self):
+        source = (API / "WeReadClient.cpp").read_text()
+        program = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+std::map<std::string, std::string> files;
+struct HalFile {
+  std::string data;
+  size_t offset = 0;
+  uint64_t fileSize64() const { return data.size(); }
+  bool seek64(uint64_t at) { offset = at; return at <= data.size(); }
+  int read(void* out, size_t size) {
+    if (offset + size > data.size()) return -1;
+    memcpy(out, data.data() + offset, size);
+    return static_cast<int>(size);
+  }
+};
+struct {
+  bool openFileForRead(const char*, const std::string& path, HalFile& file) {
+    if (!files.count(path)) return false;
+    file.data = files[path];
+    return true;
+  }
+} Storage;
+''' + method(source, "bool completeChapterXhtml") + r'''
+int main() {
+  assert(!completeChapterXhtml("missing", false));
+  files["empty"] = "";
+  assert(!completeChapterXhtml("empty", false));
+  assert(completeChapterXhtml("empty", true));
+  files["chapter"] = "<html><body>entry</body></html>";
+  assert(completeChapterXhtml("chapter", false));
+  files["chapter"].pop_back();
+  assert(!completeChapterXhtml("chapter", false));
+  assert(!completeChapterXhtml("chapter", true));
+  files["partial"] = "<html><body>";
+  assert(!completeChapterXhtml("partial", false));
+}
+'''
+        run(program)
+
     def test_resume_starts_at_the_first_missing_chapter(self):
         source = (API / "WeReadClient.cpp").read_text()
         program = extraction_preamble() + r'''
@@ -195,6 +239,9 @@ bool openImageIndex(const std::string& path, HalFile&, uint32_t& count) {
 struct StorageType {
   bool exists(const char* path) const { return WeReadStore::fileExists(path); }
 } Storage;
+bool completeChapterXhtml(const std::string& path, bool) {
+  return WeReadStore::fileExists(path);
+}
 struct Operation {
   std::string bookDir_ = "/book";
   bool chapterCached(uint32_t index) const;

@@ -480,24 +480,24 @@ TEST(WeReadClientState, RetryableChapterResponsesNeverSignalCompletion) {
   EXPECT_FALSE(WeReadClient::OperationTestPeer::shouldRetryPaidPreview(true, false, true));
 }
 
-TEST(WeReadClientState, ReusesChaptersOnlyWhenResumingAnInitialDownload) {
+TEST(WeReadClientState, ReusesChaptersEvenWhenRefreshingACompletedBook) {
   const auto reuse = WeReadClient::OperationTestPeer::reuseChapterFile;
   EXPECT_TRUE(reuse(false, true));
   EXPECT_FALSE(reuse(false, false));
-  EXPECT_FALSE(reuse(true, true));
+  EXPECT_TRUE(reuse(true, true));
   EXPECT_FALSE(reuse(true, false));
 }
 
-TEST(WeReadClientState, ResumesAtFirstPendingChapterUnlessRefreshing) {
+TEST(WeReadClientState, ResumesAtFirstPendingChapterIncludingRefresh) {
   const auto start = WeReadClient::OperationTestPeer::chapterResumeStart;
   EXPECT_EQ(start(false, 0, 0), 0u);
   EXPECT_EQ(start(false, 0, 7), 7u);
   // Every chapter cached: the pass starts after the last index and jumps to images.
   EXPECT_EQ(start(false, 0, 42), 42u);
   EXPECT_EQ(start(false, 10, 12), 12u);
-  // Refreshing a complete book restarts at the range start.
-  EXPECT_EQ(start(true, 0, 7), 0u);
-  EXPECT_EQ(start(true, 10, 12), 10u);
+  // Refreshing a complete book retains cached work.
+  EXPECT_EQ(start(true, 0, 7), 7u);
+  EXPECT_EQ(start(true, 10, 12), 12u);
 }
 
 TEST(WeReadClientState, ExposesDetailBeforePendingCover) {

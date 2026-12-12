@@ -271,14 +271,13 @@ class Operation {
   static constexpr bool shouldRetryPaidPreview(const bool paid, const bool plainText, const bool hasXhtmlTag) {
     return paid && !plainText && !hasXhtmlTag;
   }
-  static constexpr bool reuseChapterFile(const bool refreshingBook, const bool chapterExists) {
-    return !refreshingBook && chapterExists;
+  static constexpr bool reuseChapterFile(const bool /*refreshingBook*/, const bool chapterExists) {
+    return chapterExists;
   }
-  // A fresh download resumes at the first chapter missing from an interrupted
-  // cache; an explicit refresh of a complete book restarts at the range start.
-  static constexpr uint32_t chapterResumeStart(const bool refreshingBook, const uint32_t first,
+  // Both initial downloads and completed books reuse validated cached entries.
+  static constexpr uint32_t chapterResumeStart(const bool /*refreshingBook*/, const uint32_t /*first*/,
                                                const uint32_t firstPending) {
-    return refreshingBook ? first : firstPending;
+    return firstPending;
   }
   static constexpr bool imageAttemptPending(const uint8_t attempts) { return attempts < 2; }
   static constexpr bool imageRedirectAllowed(const uint8_t redirects) { return redirects < kMaxImageRedirects; }
@@ -413,6 +412,7 @@ class Operation {
   uint32_t firstChapterIndex_ = 0;
   uint32_t lastChapterIndex_ = 0;
   uint32_t chapterIndex_ = 0;
+  uint32_t chaptersReused_ = 0;
   uint32_t progressCompleted_ = 0;
   uint32_t progressTotal_ = 0;
   uint32_t progressChapterOffset_ = 0;

@@ -1887,9 +1887,9 @@ Error packageBook(const WeReadStore::BookRecord& book, const std::string& bookDi
 }
 
 void cleanupTransient(const std::string& bookDir, const std::string& finalPartPath) {
-  static constexpr const char* kNames[] = {"/shard0.part",  "/shard1.part",     "/shard3.part", "/encoded.part",
-                                           "/decoded.part", "/central.part",    "/nav.part",    "/content.part",
-                                           "/images.work",  "/images.work.part"};
+  static constexpr const char* kNames[] = {"/shard0.part",  "/shard1.part",      "/shard3.part",  "/encoded.part",
+                                           "/decoded.part", "/central.part",     "/nav.part",     "/content.part",
+                                           "/images.work",  "/images.work.part", "/toc.bin.next", "/toc.bin.next.part"};
   for (const char* name : kNames) {
     const std::string path = bookDir + name;
     if (Storage.exists(path.c_str())) Storage.remove(path.c_str());
@@ -2934,7 +2934,7 @@ Error Operation::fetchBrowseOnce() {
 
 Error Operation::fetchTocOnce() {
   TocJsonContext context;
-  context.path = tocPath_;
+  context.path = tocPath_ + ".next";
   // The SDK token buffer is 2 KiB; keep it off the shared network task stack.
   auto parser = makeUniqueNoThrow<StreamingJsonParser>(tocCallbacks(&context));
   if (!parser) {
@@ -2962,7 +2962,11 @@ Error Operation::fetchTocOnce() {
     context.writer.abort();
     return Error::Protocol;
   }
-  return context.writer.finish() ? Error::Ok : Error::SdCard;
+  if (!context.writer.finish()) return Error::SdCard;
+  if (!WeReadStore::reconcileChapterCache(bookDir_, tocPath_, context.path, checkCancellation, this)) {
+    return cancelRequested_ ? Error::Cancelled : Error::SdCard;
+  }
+  return WeReadStore::atomicReplace(context.path, tocPath_) ? Error::Ok : Error::SdCard;
 }
 
 Error Operation::fetchProgressOnce(const bool bypassCache) {
@@ -3174,15 +3178,16 @@ void Operation::startDownloadMetrics() {
   chapterDecodeMs_ = 0;
   chapterSanitizeMs_ = 0;
   shardBytes_ = 0;
+  chaptersReused_ = 0;
 }
 
 void Operation::logDownloadMetrics(const char* result) const {
   if (downloadStartedAt_ == 0) return;
   LOG_INF("WR",
           "download performance: result=%s pipelineTotalMs=%lu chapterTransferMs=%lu shardBytes=%llu "
-          "combineBase64Ms=%lu xhtmlMs=%lu",
+          "combineBase64Ms=%lu xhtmlMs=%lu chaptersReused=%u",
           result, millis() - downloadStartedAt_, chapterTransferMs_, static_cast<unsigned long long>(shardBytes_),
-          chapterDecodeMs_, chapterSanitizeMs_);
+          chapterDecodeMs_, chapterSanitizeMs_, static_cast<unsigned>(chaptersReused_));
 }
 
 bool Operation::persistCoverOverride() {
@@ -3574,9 +3579,20 @@ Error Operation::convertCoverSource(bool& converted) {
   return Error::Ok;
 }
 
+bool completeChapterXhtml(const std::string& path, const bool allowEmpty) {
+  HalFile file;
+  if (!Storage.openFileForRead("WR", path, file)) return false;
+  const uint64_t size = file.fileSize64();
+  if (size == 0) return allowEmpty;  // No annotations is a valid notes sidecar.
+  static constexpr char end[] = "</body></html>";
+  char tail[sizeof(end) - 1];
+  return size >= sizeof(tail) && file.seek64(size - sizeof(tail)) &&
+         file.read(tail, sizeof(tail)) == static_cast<int>(sizeof(tail)) && memcmp(tail, end, sizeof(tail)) == 0;
+}
+
 bool Operation::chapterCached(const uint32_t index) const {
-  if (!Storage.exists(WeReadStore::chapterPath(bookDir_, index).c_str())) return false;
-  if (!Storage.exists(WeReadStore::notesPath(bookDir_, index).c_str())) return false;
+  if (!completeChapterXhtml(WeReadStore::chapterPath(bookDir_, index), false)) return false;
+  if (!completeChapterXhtml(WeReadStore::notesPath(bookDir_, index), true)) return false;
   HalFile images;
   uint32_t count = 0;
   return WeReadStore::openImageIndex(WeReadStore::imageIndexPath(bookDir_, index), images, count);
@@ -4219,12 +4235,9 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       }
       firstChapterIndex_ = 0;
       lastChapterIndex_ = chapterCount_ - 1;
-      // An interrupted cache keeps its finished chapters on SD; continue at the
-      // first missing one. A refresh of a complete book still restarts at zero.
-      const bool refreshingBook = Storage.exists(outputPath_.c_str());
-      uint32_t firstPending = firstChapterIndex_;
-      if (!refreshingBook) firstPending = firstPendingChapter(firstChapterIndex_, lastChapterIndex_);
-      chapterIndex_ = chapterResumeStart(refreshingBook, firstChapterIndex_, firstPending);
+      // Validate and reuse one entry per step, including a completed-book refresh.
+      // Avoid a full SD scan here so cancellation stays responsive on large TOCs.
+      chapterIndex_ = firstChapterIndex_;
       progressStage_ = ProgressStage::Chapters;
       progressCompleted_ = chapterIndex_ - firstChapterIndex_;
       progressTotal_ = chapterRangeCount(firstChapterIndex_, lastChapterIndex_, chapterCount_);
@@ -4254,6 +4267,7 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       if (!WeReadStore::readTocRecord(indexFile_, chapterIndex_, chapter_)) return fail(Error::SdCard);
       chapterResponseAttempts_ = 0;
       if (reuseChapterFile(Storage.exists(outputPath_.c_str()), chapterCached(chapterIndex_))) {
+        ++chaptersReused_;
         phase_ = Phase::AdvanceChapter;
         return Event::None;
       }
