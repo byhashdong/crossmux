@@ -170,7 +170,15 @@ def find_chapters(value):
 
 class Downloader:
     def __init__(self, args, codec, cookies):
-        self.args, self.codec, self.cookies = args, codec, cookies
+        self.args, self.codec, self.cookies = args, codec, dict(cookies)
+        self.cookie_lock = threading.Lock()
+        self.renew_lock = threading.Lock()
+        self.cookie_generation = 0
+        self.account_vid = cookies['wr_vid']
+        self.cookie_jar = requests.cookies.RequestsCookieJar()
+        for name, value in cookies.items():
+            if value:
+                self.cookie_jar.set(name, value, domain='weread.qq.com', path='/')
         self.local = threading.local()
         self.stop = threading.Event()
         self.cache = args.cache / hashlib.sha256(cookies['wr_vid'].encode()).hexdigest()[:24] / args.book_id
@@ -206,19 +214,55 @@ class Downloader:
             s = requests.Session()
             s.headers.update({'User-Agent': 'Mozilla/5.0', 'Origin': HOST, 'Referer': HOST+'/',
                               'Accept': 'application/json, text/plain, */*'})
-            for k, v in self.cookies.items():
-                if v:
-                    s.cookies.set(k, v, domain='weread.qq.com', path='/')
             self.local.session = s
         return self.local.session
 
-    def request(self, path, body=None, referer=None):
+    def service_error(self, response, value):
+        code = value.get('errcode') or value.get('errCode')
+        numeric = str(code) if isinstance(code, int) else 'unknown'
+        message = str(value.get('errmsg') or value.get('errMsg') or '')[:240]
+        with self.cookie_lock:
+            for cookie in self.cookie_jar:
+                if cookie.value:
+                    message = message.replace(cookie.value, '[redacted]')
+        message = re.sub(r'https?://\S+|[A-Za-z0-9_=/+%-]{16,}', '[redacted]', message)
+        message = re.sub(r'[\x00-\x1f\x7f]', ' ', message)
+        return f'Service rejected request (HTTP {response.status_code}, code {numeric}): {message}'
+
+    def request(self, path, body=None, referer=None, allow_renew=True):
         for attempt in range(4):
             if self.stop.is_set():
                 raise DownloadError('Download stopped; completed chapters remain cached')
             try:
-                response = self.session().request('POST' if body is not None else 'GET', HOST+path,
+                session = self.session()
+                with self.cookie_lock:
+                    session.cookies.clear()
+                    session.cookies.update(self.cookie_jar)
+                    sent_skey = self.cookies.get('wr_skey')
+                    sent_generation = self.cookie_generation
+                response = session.request('POST' if body is not None else 'GET', HOST+path,
                     json=body, headers={'Referer': referer or HOST+'/'}, timeout=(15, 45), allow_redirects=False, stream=True)
+                with self.cookie_lock:
+                    received = [cookie for cookie in
+                        (response.cookies if isinstance(response.cookies, requests.cookies.RequestsCookieJar) else ())
+                        if cookie.name.startswith('wr_') and cookie.domain.lstrip('.') == 'weread.qq.com']
+                    if any(cookie.name == 'wr_vid' and cookie.value != self.account_vid for cookie in received):
+                        response.close()
+                        self.stop.set()
+                        raise DownloadError('Account changed; start a new download with the intended account')
+                    # An older in-flight response must never undo a newer session rotation.
+                    if sent_generation == self.cookie_generation:
+                        changed = False
+                        for cookie in received:
+                            old = self.cookie_jar.get(cookie.name, domain='weread.qq.com', path='/')
+                            if old != cookie.value:
+                                changed = True
+                            # Canonical scope avoids duplicate old/new values in the Cookie header.
+                            self.cookie_jar.set(cookie.name, cookie.value, domain='weread.qq.com', path='/')
+                            if cookie.name in ('wr_vid', 'wr_skey', 'wr_rt'):
+                                self.cookies[cookie.name] = cookie.value
+                        if changed:
+                            self.cookie_generation += 1
                 content = bytearray()
                 limit = 32*1024*1024 if '/chapter/' in path else 8*1024*1024
                 for block in response.iter_content(65536):
@@ -261,10 +305,18 @@ class Downloader:
                 except ValueError:
                     value = None
                 if isinstance(value, dict) and (value.get('errcode') or value.get('errCode')):
-                    self.stop.set()
                     code = value.get('errcode') or value.get('errCode')
-                    numeric = str(code) if isinstance(code, int) else 'unknown'
-                    raise DownloadError('Service rejected this account or content request (code '+numeric+')')
+                    if code == -2012 and allow_renew and self.cookies.get('wr_rt'):
+                        with self.renew_lock:
+                            if self.cookies.get('wr_skey') == sent_skey:
+                                renewed = self.request('/web/login/renewal',
+                                    {'rq': '%2Fweb%2Fbook%2Fread', 'ql': False}, allow_renew=False).json()
+                                if not renewed.get('succeed'):
+                                    self.stop.set()
+                                    raise DownloadError('Session renewal failed; log in using the Mac simulator')
+                        return self.request(path, body, referer, allow_renew=False)
+                    self.stop.set()
+                    raise DownloadError(self.service_error(response, value))
             return response
         raise DownloadError('Request retry exhausted')
 

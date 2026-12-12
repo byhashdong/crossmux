@@ -4,6 +4,7 @@ import unittest
 import argparse
 import json
 import threading
+import requests
 from unittest.mock import Mock, patch
 from pathlib import Path
 from download import Codec, DownloadError, Downloader, atomic, digest, json_bytes, find_chapters, validate_epub
@@ -171,6 +172,116 @@ class CacheAndPackageTests(unittest.TestCase):
         self.assertEqual(len(started), 2)
         self.assertEqual(json.loads((self.d.cache/'last-run.json').read_text())['status'], 'interrupted')
         self.assertFalse(self.args.output.exists())
+
+    def response(self, value, cookies=None):
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(value).encode()
+        response._content_consumed = True
+        response.cookies = cookies or requests.cookies.RequestsCookieJar()
+        return response
+
+    def test_service_error_sanitizes_message_and_does_not_renew_busy(self):
+        self.d.local.session = Mock()
+        self.d.local.session.request.return_value = self.response(
+            {'errcode': -10102, 'errmsg': 'busy offline https://secret.invalid/token'})
+        with self.assertRaisesRegex(DownloadError, 'HTTP 200, code -10102') as error:
+            self.d.request('/web/book/info')
+        self.assertNotIn('offline', str(error.exception))
+        self.assertNotIn('secret.invalid', str(error.exception))
+        self.assertEqual(self.d.local.session.request.call_count, 1)
+
+    def test_rotated_cookie_reaches_new_worker(self):
+        jar = requests.cookies.RequestsCookieJar()
+        jar.set('wr_skey', 'rotated', domain='weread.qq.com', path='/')
+        self.d.local.session = Mock()
+        self.d.local.session.request.return_value = self.response({'ok': True}, jar)
+        self.d.request('/web/book/info')
+        del self.d.local.session
+        self.assertEqual(self.d.cookies['wr_skey'], 'rotated')
+        session = self.d.session()
+        with patch.object(session, 'request', return_value=self.response({'ok': True})):
+            self.d.request('/web/book/info')
+        self.assertEqual(session.cookies.get('wr_skey'), 'rotated')
+
+    def test_dotted_rotation_sends_only_one_cookie_value(self):
+        self.d.cookie_jar.set('wr_skey', 'old', domain='weread.qq.com', path='/')
+        jar = requests.cookies.RequestsCookieJar()
+        jar.set('wr_skey', 'rotated', domain='.weread.qq.com', path='/web')
+        session = self.d.session()
+        headers = []
+        def send(request, **kwargs):
+            headers.append(request.headers.get('Cookie', ''))
+            return self.response({'ok': True}, jar if len(headers) == 1 else None)
+        with patch.object(session, 'send', side_effect=send):
+            self.d.request('/web/book/info')
+            self.d.request('/web/book/info')
+        self.assertEqual(headers[1].count('wr_skey='), 1)
+        self.assertIn('wr_skey=rotated', headers[1])
+        self.assertNotIn('wr_skey=old', headers[1])
+
+    def test_stale_inflight_cookie_cannot_overwrite_renewal(self):
+        self.d.cookies.update(wr_skey='old', wr_rt='refresh')
+        self.d.cookie_jar.set('wr_skey', 'old', domain='weread.qq.com', path='/')
+        started, release = threading.Event(), threading.Event()
+        stale_jar, renewed_jar = requests.cookies.RequestsCookieJar(), requests.cookies.RequestsCookieJar()
+        stale_jar.set('wr_skey', 'stale', domain='.weread.qq.com', path='/')
+        renewed_jar.set('wr_skey', 'renewed', domain='.weread.qq.com', path='/')
+        errors = []
+        def stale_worker():
+            self.d.local.session = Mock()
+            def delayed(*args, **kwargs):
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError('renewal did not complete')
+                return self.response({'ok': True}, stale_jar)
+            self.d.local.session.request.side_effect = delayed
+            try:
+                self.d.request('/web/book/info')
+            except Exception as error:
+                errors.append(error)
+        thread = threading.Thread(target=stale_worker)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.d.local.session = Mock()
+            self.d.local.session.request.side_effect = [self.response({'errcode': -2012}),
+                self.response({'succeed': True}, renewed_jar), self.response({'ok': True})]
+            self.d.request('/web/book/info')
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.d.cookies['wr_skey'], 'renewed')
+        self.assertEqual(self.d.cookie_jar.get('wr_skey'), 'renewed')
+
+    def test_changed_account_rejected_before_chapter_cache_write(self):
+        item = dict(chapterUid=10, title='Chapter', chapterIdx=1)
+        self.d.manifest = {'chapters': {}}
+        self.d.local.psvts = 'authorized'
+        jar = requests.cookies.RequestsCookieJar()
+        jar.set('wr_vid', 'different-account', domain='.weread.qq.com', path='/')
+        jar.set('wr_skey', 'different-key', domain='.weread.qq.com', path='/')
+        self.d.local.session = Mock()
+        self.d.local.session.request.return_value = self.response({'bookId': '1'}, jar)
+        with self.assertRaisesRegex(DownloadError, 'Account changed'):
+            self.d.chapter(item)
+        self.assertTrue(self.d.stop.is_set())
+        self.assertEqual(self.d.cookies['wr_vid'], 'offline')
+        self.assertFalse((self.d.cache/'10'/'raw').exists())
+        self.assertEqual(self.d.manifest['chapters'], {})
+
+    def test_expired_session_renews_once_then_retries_original(self):
+        self.d.cookies.update(wr_skey='old', wr_rt='refresh')
+        self.d.local.session = Mock()
+        jar = requests.cookies.RequestsCookieJar()
+        jar.set('wr_skey', 'renewed', domain='weread.qq.com', path='/')
+        self.d.local.session.request.side_effect = [self.response({'errcode': -2012}),
+            self.response({'succeed': True}, jar), self.response({'ok': True})]
+        self.assertEqual(self.d.request('/web/book/info').json(), {'ok': True})
+        self.assertEqual(self.d.local.session.request.call_count, 3)
+        self.assertEqual(self.d.cookies['wr_skey'], 'renewed')
 
     def test_429_waits_then_success(self):
         response = Mock(status_code=429, headers={'Retry-After':'7'})

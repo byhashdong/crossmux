@@ -41,6 +41,15 @@ its bounded output vector once before collecting bytes and reports allocation fa
 without letting a C++ exception cross the Python bridge. Paid XHTML responses use the
 production XHTML tag probe; paid denial/preview text is rejected before caching.
 
+Session-cookie rotations are shared between workers in memory, with one canonical
+cookie per name; older in-flight responses cannot undo a newer rotation. A changed
+account ID stops the run before accepting that response. Only the explicit `-2012`
+expiry response attempts ordinary session renewal. Other service errors retain their
+sanitized code/message and stop; the observed `-10102` has not been reproduced in
+the latest checks, and its meaning remains unknown. Rotated credentials are not
+written back to the simulator session file. If the original session no longer works
+after restarting, sign in again in the simulator and rerun with the same cache.
+
 EPUB packaging preserves the production sanitizer's footnotes and images, checks
 ZIP integrity, parses every XML document, and checks internal file and fragment references before
 atomically replacing the output. Unknown image hosts fail packaging while retaining
