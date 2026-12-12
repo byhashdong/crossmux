@@ -176,3 +176,19 @@ build; their absence in release logs is not proof of zero allocation failures.
 For stability acceptance, repeat each network workflow ten times per device,
 including warm BLE use, and investigate any TLS retry, unexpected reboot or
 missing statistics. Build and host-test success do not replace these checks.
+# Simulator chapter pacing
+
+For a deliberately slow resumable WeRead cache run, start the existing simulator
+with `CROSSMUX_WEREAD_CHAPTER_INTERVAL_SECONDS=120`. The optional integer seconds
+value accepts 0–86400; unset, malformed, or out-of-range values disable pacing.
+This setting is compiled only for `SIMULATOR`, with no firmware state or heap
+allocation. Each newly sanitized and persisted chapter starts a nonblocking
+pause before the next missing chapter. Existing cached entries are reused
+without starting another pause; cancellation remains available during the wait.
+No delay is added before packaging when all selected chapters are cached.
+
+Verify a run by observing `simulator chapter pause: ms=120000` after a new
+chapter, checking its cache files persist, then cancelling during the pause and
+restarting. Cached chapters should advance immediately, with the first missing
+chapter fetched normally. HTTP 429 ends the simulator run (including image
+requests); chapter protocol/integrity failures already stop the operation.

@@ -6,6 +6,29 @@
 
 #include "WeReadClient.h"
 #include "WeReadProtocol.h"
+#include "WeReadSimulatorPacing.h"
+
+TEST(WeReadSimulatorPacing, BoundsEnvironmentWithoutOverflow) {
+  using WeReadSimulatorPacing::intervalMs;
+  EXPECT_EQ(intervalMs(nullptr), 0U);
+  EXPECT_EQ(intervalMs(""), 0U);
+  EXPECT_EQ(intervalMs("0"), 0U);
+  EXPECT_EQ(intervalMs("120"), 120000U);
+  EXPECT_EQ(intervalMs("86400"), 86400000U);
+  for (const char* invalid : {"-1", "+1", "120s", " 120", "86401", "999999999999999999999999"}) {
+    EXPECT_EQ(intervalMs(invalid), 0U);
+  }
+}
+
+TEST(WeReadSimulatorPacing, WaitDeadlineHandlesClockWrap) {
+  using WeReadSimulatorPacing::waiting;
+  EXPECT_TRUE(waiting(100, 120100));
+  EXPECT_FALSE(waiting(120100, 120100));
+  EXPECT_FALSE(waiting(120101, 120100));
+  EXPECT_TRUE(waiting(UINT32_MAX - 100, 119899));
+  EXPECT_TRUE(waiting(119898, 119899));
+  EXPECT_FALSE(waiting(119899, 119899));
+}
 
 namespace WeReadClient {
 

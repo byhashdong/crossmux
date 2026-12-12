@@ -28,6 +28,12 @@
 #include "WeReadProtocol.h"
 #include "WeReadXhtmlCodec.h"
 
+#ifdef SIMULATOR
+#include <cstdlib>
+
+#include "WeReadSimulatorPacing.h"
+#endif
+
 namespace WeReadClient {
 namespace {
 
@@ -3169,6 +3175,16 @@ Error Operation::fetchShardOnce(const char* endpoint, const std::string& destina
                                   sizeof(ioBuffer_), &bookSession_, checkCancellation, this, acceptChapterStatus);
   chapterTransferMs_ += millis() - startedAt;
   shardBytes_ += context.size;
+#ifdef SIMULATOR
+  if (error == Error::Ok && responseStatus_ == 200 && !smallFileIsEmptyObject(destination)) {
+    WeReadProtocol::PrimaryResponseProbe probe(url_, sizeof(url_));
+    uint64_t bytes = 0;
+    if (!probePrimaryResponse(destination, probe, ioBuffer_, sizeof(ioBuffer_), bytes)) return Error::SdCard;
+    // Error JSON (including -10102) is never a content shard. Stop before
+    // another shard request; retain the normal session-expiry recovery.
+    if (probe.jsonObject() && !probe.sessionExpired() && !probe.textMetadata()) return Error::Integrity;
+  }
+#endif
   return error;
 }
 
@@ -3435,6 +3451,21 @@ Error Operation::requestImage(WeReadStore::ImageRecord& image, WeReadStore::Imag
     imageBytes_ += file.size;
     if (file.size > 0) ++imageFilesCreated_;
   }
+
+#ifdef SIMULATOR
+  // A rate limit ends this run; keep persisted chapter/image work for resume.
+  bool jsonError = false;
+  if (responseStatus_ == 200 && file.size > 0 && magicType == WeReadProtocol::ImageType::None) {
+    WeReadProtocol::PrimaryResponseProbe probe(url_, sizeof(url_));
+    uint64_t bytes = 0;
+    if (!probePrimaryResponse(partPath, probe, ioBuffer_, sizeof(ioBuffer_), bytes)) return Error::SdCard;
+    jsonError = probe.jsonObject();
+  }
+  if (responseStatus_ == 429 || jsonError) {
+    if (Storage.exists(partPath.c_str())) Storage.remove(partPath.c_str());
+    return Error::Protocol;
+  }
+#endif
 
   const auto recoverableFailure = [this, &state, &attempts, &partPath, trackProgress](const bool resetSession) {
     if (resetSession) bookSession_.reset();
@@ -3871,6 +3902,14 @@ Operation::Event Operation::decodeChapter(const bool plainText, const WeReadStor
           static_cast<unsigned long long>(decodedBytes));
   cleanup();
   if (!ok) return fail(cancelRequested_ ? Error::Cancelled : Error::SdCard);
+  // A persisted chapter ends response retries. Otherwise the retry guard in
+  // step() would mistake the simulator pacing deadline for a retry delay.
+  chapterResponseAttempts_ = 0;
+#ifdef SIMULATOR
+  const uint32_t interval = WeReadSimulatorPacing::intervalMs(std::getenv("CROSSMUX_WEREAD_CHAPTER_INTERVAL_SECONDS"));
+  nextActionAt_ = interval ? static_cast<uint32_t>(millis()) + interval : 0;
+  if (interval) LOG_INF("WR", "simulator chapter pause: ms=%u", static_cast<unsigned>(interval));
+#endif
   phase_ = Phase::AdvanceChapter;
   return Event::None;
 }
@@ -4270,6 +4309,14 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
         phase_ = Phase::AdvanceChapter;
         return Event::None;
       }
+#ifdef SIMULATOR
+      if (checkCancellation(this)) return cancelNow();
+      if (nextActionAt_ != 0 &&
+          WeReadSimulatorPacing::waiting(static_cast<uint32_t>(millis()), static_cast<uint32_t>(nextActionAt_))) {
+        return Event::None;
+      }
+      nextActionAt_ = 0;
+#endif
       if (!makeReaderReferer(book_.bookId, chapter_.chapterUid, referer_)) return fail(Error::Protocol);
       if (!psvts_[0]) {
         if (!TimeUtils::isClockValid()) {
