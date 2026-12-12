@@ -412,7 +412,6 @@ class Operation {
   uint32_t firstChapterIndex_ = 0;
   uint32_t lastChapterIndex_ = 0;
   uint32_t chapterIndex_ = 0;
-  uint32_t chaptersReused_ = 0;
   uint32_t progressCompleted_ = 0;
   uint32_t progressTotal_ = 0;
   uint32_t progressChapterOffset_ = 0;

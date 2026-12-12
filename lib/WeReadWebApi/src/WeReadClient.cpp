@@ -3178,16 +3178,15 @@ void Operation::startDownloadMetrics() {
   chapterDecodeMs_ = 0;
   chapterSanitizeMs_ = 0;
   shardBytes_ = 0;
-  chaptersReused_ = 0;
 }
 
 void Operation::logDownloadMetrics(const char* result) const {
   if (downloadStartedAt_ == 0) return;
   LOG_INF("WR",
           "download performance: result=%s pipelineTotalMs=%lu chapterTransferMs=%lu shardBytes=%llu "
-          "combineBase64Ms=%lu xhtmlMs=%lu chaptersReused=%u",
+          "combineBase64Ms=%lu xhtmlMs=%lu",
           result, millis() - downloadStartedAt_, chapterTransferMs_, static_cast<unsigned long long>(shardBytes_),
-          chapterDecodeMs_, chapterSanitizeMs_, static_cast<unsigned>(chaptersReused_));
+          chapterDecodeMs_, chapterSanitizeMs_);
 }
 
 bool Operation::persistCoverOverride() {
@@ -4267,7 +4266,7 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       if (!WeReadStore::readTocRecord(indexFile_, chapterIndex_, chapter_)) return fail(Error::SdCard);
       chapterResponseAttempts_ = 0;
       if (reuseChapterFile(Storage.exists(outputPath_.c_str()), chapterCached(chapterIndex_))) {
-        ++chaptersReused_;
+        LOG_DBG("WR", "reuse cached entry: %u", static_cast<unsigned>(chapterIndex_));
         phase_ = Phase::AdvanceChapter;
         return Event::None;
       }
