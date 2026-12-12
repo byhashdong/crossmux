@@ -28,12 +28,6 @@
 #include "WeReadProtocol.h"
 #include "WeReadXhtmlCodec.h"
 
-#ifdef SIMULATOR
-#include <cstdlib>
-
-#include "WeReadSimulatorPacing.h"
-#endif
-
 namespace WeReadClient {
 namespace {
 
@@ -3902,14 +3896,6 @@ Operation::Event Operation::decodeChapter(const bool plainText, const WeReadStor
           static_cast<unsigned long long>(decodedBytes));
   cleanup();
   if (!ok) return fail(cancelRequested_ ? Error::Cancelled : Error::SdCard);
-  // A persisted chapter ends response retries. Otherwise the retry guard in
-  // step() would mistake the simulator pacing deadline for a retry delay.
-  chapterResponseAttempts_ = 0;
-#ifdef SIMULATOR
-  const uint32_t interval = WeReadSimulatorPacing::intervalMs(std::getenv("CROSSMUX_WEREAD_CHAPTER_INTERVAL_SECONDS"));
-  nextActionAt_ = interval ? static_cast<uint32_t>(millis()) + interval : 0;
-  if (interval) LOG_INF("WR", "simulator chapter pause: ms=%u", static_cast<unsigned>(interval));
-#endif
   phase_ = Phase::AdvanceChapter;
   return Event::None;
 }
@@ -4311,11 +4297,6 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       }
 #ifdef SIMULATOR
       if (checkCancellation(this)) return cancelNow();
-      if (nextActionAt_ != 0 &&
-          WeReadSimulatorPacing::waiting(static_cast<uint32_t>(millis()), static_cast<uint32_t>(nextActionAt_))) {
-        return Event::None;
-      }
-      nextActionAt_ = 0;
 #endif
       if (!makeReaderReferer(book_.bookId, chapter_.chapterUid, referer_)) return fail(Error::Protocol);
       if (!psvts_[0]) {

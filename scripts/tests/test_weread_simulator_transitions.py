@@ -28,7 +28,7 @@ def run(program, sources=()):
 
 
 class SimulatorTransitionsTest(unittest.TestCase):
-    def test_retried_success_pause_cancel_and_cached_prefix(self):
+    def test_retried_success_continues_immediately_cancel_and_cached_prefix(self):
         source = (API / "WeReadClient.cpp").read_text()
         step = method(source, "Operation::Event Operation::step(")
         prefix = step[:step.index("  switch (phase_)")]
@@ -40,7 +40,6 @@ class SimulatorTransitionsTest(unittest.TestCase):
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include "WeReadSimulatorPacing.h"
 #define LOG_INF(...) ((void)0)
 #define LOG_DBG(...) ((void)0)
 inline unsigned long ticks = 5000;
@@ -114,28 +113,28 @@ struct Operation {
         program += r'''
 bool cancel(void* count) { ++*static_cast<int*>(count); return true; }
 int main() {
- setenv("CROSSMUX_WEREAD_CHAPTER_INTERVAL_SECONDS", "120", 1);
  Operation op;
  assert(op.retryChapterResponse() == Operation::Event::None);
  assert(op.chapterResponseAttempts_ == 1);
  ticks = op.nextActionAt_;
  assert(op.decodeChapter(true, nullptr, nullptr) == Operation::Event::None);
- assert(op.chapterResponseAttempts_ == 0);
+ assert(op.chapterResponseAttempts_ == 1);
  const auto persistedAt = ticks;
- assert(op.nextActionAt_ == persistedAt + 120000);
+ assert(op.nextActionAt_ == persistedAt);
  assert(op.step() == Operation::Event::ChapterComplete);
  assert(ticks == persistedAt);
  assert(op.step() == Operation::Event::None);
- assert(op.phase_ == Operation::Phase::LoadChapter && ticks == persistedAt);
+ assert(op.phase_ == Operation::Phase::FetchReader && ticks == persistedAt);
+ assert(op.chapterResponseAttempts_ == 0);
+ op.phase_ = Operation::Phase::LoadChapter;
  int calls = 0;
  assert(op.step(nullptr, nullptr, cancel, &calls) == Operation::Event::Cancelled);
  assert(calls == 1 && ticks == persistedAt);
  assert(op.shouldCancel_ == nullptr && op.cancelContext_ == nullptr);
- // A cached prefix advances without spending any of the new chapter deadline.
+ // A cached prefix and its next missing chapter advance at the same clock.
  Operation cached;
  cached.phase_ = Operation::Phase::LoadChapter;
  cached.cachedUntil = 3;
- cached.nextActionAt_ = ticks + 120000;
  for (unsigned i = 0; i < 3; ++i) {
    assert(cached.step() == Operation::Event::None);
    assert(cached.phase_ == Operation::Phase::AdvanceChapter);
@@ -143,12 +142,9 @@ int main() {
  }
  assert(cached.chapterIndex_ == 3 && ticks == persistedAt);
  assert(cached.step() == Operation::Event::None);
- assert(cached.phase_ == Operation::Phase::LoadChapter);
- ticks += 120000;
- assert(cached.step() == Operation::Event::None);
  assert(cached.phase_ == Operation::Phase::FetchReader);
  assert(cached.nextActionAt_ == 0);
- // Failed persistence must not schedule pacing or clear retry state.
+ // Failed persistence preserves retry state.
  Operation failed;
  failed.chapterResponseAttempts_ = 1;
  WeReadXhtmlCodec::sanitizeOk = false;
