@@ -20,10 +20,16 @@ The simulator login uses its documented fixed device key; physical-device sessio
 files use a different key and are deliberately unsupported.
 
 Default concurrency is two chapters, configurable with `--workers 1` through `4`.
-Each worker owns a persistent requests session. Requests have connect/read timeouts,
+Each worker owns a persistent requests session. All workers share a request-start
+budget of 1 request/second, including retries and renewal. Configure it with
+`--requests-per-second` (>0, at most 2); increasing workers overlaps local work
+and network latency without multiplying that budget. Requests have connect/read timeouts,
 response size limits and bounded retry/backoff; authentication/access rejection
-stops further scheduling. Rate limits use Retry-After (capped at 60 seconds) and
-stop after bounded retries. Interrupted runs retain completed raw chapters; rerun
+stops further scheduling. HTTP 429 and the observed HTTP 200 `-10102` / `Hit api rate limit.` response
+share a cooldown across workers: 60, 120, then 240 seconds before retries,
+respecting a longer Retry-After up to 240 seconds. Four failed attempts stop the
+run. Other `-10102` messages remain ordinary service errors. Cancellation wakes
+workers waiting for pacing or cooldown; already in-flight requests may finish. Interrupted runs retain completed raw chapters; rerun
 the same command to resume. In-flight requests may take their timeout to exit.
 
 Cache defaults to `~/Library/Caches/CrossMux/weread/<account hash>/<book ID>`.
@@ -45,8 +51,8 @@ Session-cookie rotations are shared between workers in memory, with one canonica
 cookie per name; older in-flight responses cannot undo a newer rotation. A changed
 account ID stops the run before accepting that response. Only the explicit `-2012`
 expiry response attempts ordinary session renewal. Other service errors retain their
-sanitized code/message and stop; the observed `-10102` has not been reproduced in
-the latest checks, and its meaning remains unknown. Rotated credentials are not
+sanitized code/message and stop; the exact `-10102` rate-limit response above uses the shared cooldown and never
+triggers session renewal. Rotated credentials are not
 written back to the simulator session file. If the original session no longer works
 after restarting, sign in again in the simulator and rerun with the same cache.
 
@@ -55,7 +61,10 @@ ZIP integrity, parses every XML document, and checks internal file and fragment 
 atomically replacing the output. Unknown image hosts fail packaging while retaining
 all original chapter data. Image requests have no account cookies. `last-run.json`
 in the cache records chapter/reuse counts, workers, elapsed time and output path on
-success; interrupted chapter runs record their partial progress. Existing EPUB output
+success, plus actual request, retry, rate-limit, network-failure, HTTP-failure and
+service-failure counters. Failed runs also record metrics, including failures during
+metadata loading or packaging. Image-host HTTP 429 stops packaging immediately
+while preserving chapter and image caches. Existing EPUB output
 is replaced only after complete validation.
 
 ```sh

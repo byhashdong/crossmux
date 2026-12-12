@@ -19,6 +19,7 @@ from urllib.parse import quote, urlparse, unquote
 import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
+from email.utils import parsedate_to_datetime
 import requests
 
 HERE = Path(__file__).resolve().parent
@@ -168,6 +169,33 @@ def find_chapters(value):
     return result
 
 
+class RequestGate:
+    """One request-start budget and cooldown shared by every worker."""
+    def __init__(self, stop, rate=1.0, clock=time.monotonic, wait=None):
+        if not 0 < rate <= 2:
+            raise ValueError('requests per second must be greater than zero and at most 2')
+        self.stop, self.clock = stop, clock
+        self.wait = wait or stop.wait
+        self.interval = 1.0 / rate
+        self.lock = threading.Lock()
+        self.next_start = self.cooldown_until = 0.0
+
+    def acquire(self):
+        while not self.stop.is_set():
+            with self.lock:
+                now = self.clock()
+                delay = max(self.next_start, self.cooldown_until) - now
+                if delay <= 0:
+                    self.next_start = now + self.interval
+                    return now
+            self.wait(delay)
+        raise DownloadError('Download stopped; completed chapters remain cached')
+
+    def cooldown(self, delay):
+        with self.lock:
+            self.cooldown_until = max(self.cooldown_until, self.clock() + delay)
+
+
 class Downloader:
     def __init__(self, args, codec, cookies):
         self.args, self.codec, self.cookies = args, codec, dict(cookies)
@@ -181,6 +209,10 @@ class Downloader:
                 self.cookie_jar.set(name, value, domain='weread.qq.com', path='/')
         self.local = threading.local()
         self.stop = threading.Event()
+        self.gate = RequestGate(self.stop, getattr(args, 'requests_per_second', 1.0))
+        self.metrics_lock = threading.Lock()
+        self.metrics = dict(requests=0, network_failures=0, rate_limits=0, http_failures=0,
+                            service_failures=0, retry_attempts=0)
         self.cache = args.cache / hashlib.sha256(cookies['wr_vid'].encode()).hexdigest()[:24] / args.book_id
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cache_lock = open(self.cache / '.lock', 'a')
@@ -229,10 +261,32 @@ class Downloader:
         message = re.sub(r'[\x00-\x1f\x7f]', ' ', message)
         return f'Service rejected request (HTTP {response.status_code}, code {numeric}): {message}'
 
+    def metric(self, name):
+        with self.metrics_lock:
+            self.metrics[name] += 1
+
+    def rate_limit(self, response, attempt):
+        self.metric('rate_limits')
+        if attempt == 3:
+            self.stop.set()
+            raise DownloadError('Service rate limit reached after 4 attempts; retry later with cached chapters')
+        # A malformed or distant Retry-After cannot produce an unbounded wait.
+        try:
+            retry_after = float(response.headers.get('Retry-After', '0'))
+        except (ValueError, TypeError):
+            try:
+                retry_after = parsedate_to_datetime(response.headers.get('Retry-After', '')).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError):
+                retry_after = 0
+        self.gate.cooldown(min(240, max(60 * 2**attempt, retry_after)))
+
     def request(self, path, body=None, referer=None, allow_renew=True):
         for attempt in range(4):
             if self.stop.is_set():
                 raise DownloadError('Download stopped; completed chapters remain cached')
+            self.gate.acquire()
+            if attempt:
+                self.metric('retry_attempts')
             try:
                 session = self.session()
                 with self.cookie_lock:
@@ -240,6 +294,7 @@ class Downloader:
                     session.cookies.update(self.cookie_jar)
                     sent_skey = self.cookies.get('wr_skey')
                     sent_generation = self.cookie_generation
+                self.metric('requests')
                 response = session.request('POST' if body is not None else 'GET', HOST+path,
                     json=body, headers={'Referer': referer or HOST+'/'}, timeout=(15, 45), allow_redirects=False, stream=True)
                 with self.cookie_lock:
@@ -274,24 +329,19 @@ class Downloader:
                 response._content_consumed = True
                 response.close()
             except requests.RequestException:
+                self.metric('network_failures')
                 if attempt == 3:
                     raise DownloadError('Network request failed after retries') from None
                 self.stop.wait(2**attempt)
                 continue
+            if response.status_code >= 400:
+                self.metric('http_failures')
             if response.status_code in (401, 403):
                 self.stop.set()
                 raise DownloadError('Authentication or access denied; resume after confirming account access')
             if response.status_code == 429:
-                if attempt < 3:
-                    try:
-                        delay = min(60, max(2**attempt, int(response.headers.get('Retry-After', '0'))))
-                    except ValueError:
-                        delay = 2**attempt
-                    if self.stop.wait(delay):
-                        raise DownloadError('Download stopped')
-                    continue
-                self.stop.set()
-                raise DownloadError('Service rate limit reached; retry later with cached chapters')
+                self.rate_limit(response, attempt)
+                continue
             if response.status_code >= 500:
                 if attempt == 3:
                     raise DownloadError('Service unavailable after retries')
@@ -306,6 +356,11 @@ class Downloader:
                     value = None
                 if isinstance(value, dict) and (value.get('errcode') or value.get('errCode')):
                     code = value.get('errcode') or value.get('errCode')
+                    message = str(value.get('errmsg') or value.get('errMsg') or '').strip()
+                    if code == -10102 and message == 'Hit api rate limit.':
+                        self.rate_limit(response, attempt)
+                        continue
+                    self.metric('service_failures')
                     if code == -2012 and allow_renew and self.cookies.get('wr_rt'):
                         with self.renew_lock:
                             if self.cookies.get('wr_skey') == sent_skey:
@@ -368,6 +423,21 @@ class Downloader:
         return uid, reused
 
     def run(self):
+        started = time.monotonic()
+        self.run_progress = dict(chapters=0, reused=0)
+        try:
+            self._run()
+        except BaseException:
+            self.stop.set()
+            # Include metadata/packaging failures as well as chapter failures.
+            path = self.cache / 'last-run.json'
+            record = dict(self.run_progress)
+            record.update(status='interrupted', seconds=time.monotonic()-started,
+                          workers=self.args.workers, metrics=dict(self.metrics))
+            atomic(path, json_bytes(record))
+            raise
+
+    def _run(self):
         info = self.request('/web/book/info?bookId='+quote(self.args.book_id)).json()
         toc = self.request('/web/book/chapterInfos', {'bookIds': [self.args.book_id]}).json()
         chapters = find_chapters(toc)
@@ -395,6 +465,7 @@ class Downloader:
                             raise
                         count += 1
                         reused += hit
+                        self.run_progress.update(chapters=count, reused=reused)
                         if count % 10 == 0 or count == len(chapters):
                             print(f'Completed {count}/{len(chapters)}; reused {reused}', flush=True)
                         item = next(pending, None)
@@ -406,13 +477,13 @@ class Downloader:
                 pool.shutdown(wait=True, cancel_futures=True)
         except BaseException:
             self.stop.set()
-            atomic(self.cache/'last-run.json', json_bytes(dict(status='interrupted', chapters=count, reused=reused, seconds=time.monotonic()-started, workers=self.args.workers)))
+            atomic(self.cache/'last-run.json', json_bytes(dict(status='interrupted', chapters=count, reused=reused, seconds=time.monotonic()-started, workers=self.args.workers, metrics=self.metrics)))
             raise
         title = info.get('title', self.args.book_id)
         author = info.get('author', '')
         self.package(chapters, title, author)
         elapsed = time.monotonic()-started
-        atomic(self.cache/'last-run.json', json_bytes(dict(status='complete', chapters=count, reused=reused, seconds=elapsed, workers=self.args.workers, output=str(self.args.output))))
+        atomic(self.cache/'last-run.json', json_bytes(dict(status='complete', chapters=count, reused=reused, seconds=elapsed, workers=self.args.workers, output=str(self.args.output), metrics=self.metrics)))
         print(f'Validated EPUB: {self.args.output}; cache reused {reused}/{count}; seconds {elapsed:.1f}', flush=True)
 
     def package(self, chapters, title, author):
@@ -463,6 +534,8 @@ class Downloader:
                 return data
         # Separate session without account cookies; reject redirects to avoid credential/host confusion.
         try:
+            self.gate.acquire()
+            self.metric('requests')
             r = requests.get(url, timeout=(15,45), allow_redirects=False, stream=True)
             data = bytearray()
             for block in r.iter_content(65536):
@@ -474,7 +547,13 @@ class Downloader:
             r._content_consumed = True
             r.close()
         except requests.RequestException:
+            self.metric('network_failures')
             raise DownloadError('Image download failed; chapters remain cached') from None
+        if r.status_code == 429:
+            self.metric('http_failures')
+            self.metric('rate_limits')
+            self.stop.set()
+            raise DownloadError('Image service rate limit reached; retry later with cached chapters')
         if r.status_code != 200 or not (r.content.startswith(b'\x89PNG\r\n\x1a\n') or r.content.startswith(b'\xff\xd8\xff')):
             raise DownloadError('Image response invalid; chapters remain cached')
         atomic(path, r.content)
@@ -519,10 +598,13 @@ def main():
     parser.add_argument('--book-id', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cache', type=Path, default=Path.home()/'Library/Caches/CrossMux/weread')
+    parser.add_argument('--requests-per-second', type=float, default=1.0, help='Global request rate, >0 and <=2 (default: 1)')
     parser.add_argument('--workers', type=int, choices=range(1,5), default=2)
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', args.book_id):
         parser.error('invalid book ID')
+    if not 0 < args.requests_per_second <= 2:
+        parser.error('--requests-per-second must be greater than zero and at most 2')
     os.umask(0o077)
     try:
         Downloader(args, Codec(), load_session(args.session)).run()

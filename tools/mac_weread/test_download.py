@@ -7,7 +7,7 @@ import threading
 import requests
 from unittest.mock import Mock, patch
 from pathlib import Path
-from download import Codec, DownloadError, Downloader, atomic, digest, json_bytes, find_chapters, validate_epub
+from download import Codec, DownloadError, Downloader, RequestGate, atomic, digest, json_bytes, find_chapters, validate_epub
 
 class OfflineTests(unittest.TestCase):
     @classmethod
@@ -283,16 +283,123 @@ class CacheAndPackageTests(unittest.TestCase):
         self.assertEqual(self.d.local.session.request.call_count, 3)
         self.assertEqual(self.d.cookies['wr_skey'], 'renewed')
 
+    def fake_gate(self):
+        now = [0.0]
+        waits = []
+        def wait(delay):
+            waits.append(delay)
+            now[0] += delay
+        self.d.gate = RequestGate(self.d.stop, clock=lambda: now[0], wait=wait)
+        return now, waits
+
     def test_429_waits_then_success(self):
-        response = Mock(status_code=429, headers={'Retry-After':'7'})
-        response.iter_content.return_value = [b'limit']
-        success = Mock(status_code=200, headers={})
-        success.iter_content.return_value = [b'ok']
+        now, waits = self.fake_gate()
+        response = self.response({'limited': True})
+        response.status_code = 429
+        response.headers['Retry-After'] = '7'
         self.d.local.session = Mock()
-        self.d.local.session.request.side_effect = [response, success]
-        with patch.object(self.d.stop, 'wait', return_value=False) as wait:
+        self.d.local.session.request.side_effect = [response, self.response({'ok': True})]
+        self.d.request('/web/book/info')
+        self.assertEqual(waits, [60])
+        self.assertEqual(self.d.metrics['requests'], 2)
+
+    def test_exact_service_rate_limit_retries_without_renewal(self):
+        now, waits = self.fake_gate()
+        self.d.cookies.update(wr_rt='refresh')
+        self.d.local.session = Mock()
+        self.d.local.session.request.return_value = self.response(
+            {'errcode': -10102, 'errmsg': 'Hit api rate limit.'})
+        with self.assertRaisesRegex(DownloadError, 'after 4 attempts'):
             self.d.request('/web/book/info')
-            wait.assert_called_once_with(7)
+        self.assertEqual(waits, [60, 120, 240])
+        self.assertEqual(self.d.local.session.request.call_count, 4)
+        self.assertTrue(self.d.stop.is_set())
+        self.assertEqual(self.d.metrics['retry_attempts'], 3)
+
+    def test_metadata_failure_records_current_metrics_not_previous_progress(self):
+        atomic(self.d.cache/'last-run.json', json_bytes(dict(status='complete', chapters=999)))
+        self.d.request = Mock(side_effect=DownloadError('metadata failed'))
+        with self.assertRaisesRegex(DownloadError, 'metadata failed'):
+            self.d.run()
+        record = json.loads((self.d.cache/'last-run.json').read_text())
+        self.assertEqual(record['chapters'], 0)
+        self.assertEqual(record['status'], 'interrupted')
+        self.assertEqual(record['metrics']['requests'], 0)
+
+    def test_retry_after_bounded(self):
+        self.fake_gate()
+        response = self.response({})
+        response.headers['Retry-After'] = '999999'
+        self.d.rate_limit(response, 0)
+        self.assertEqual(self.d.gate.cooldown_until, 240)
+
+
+class GateTests(unittest.TestCase):
+    def test_concurrent_global_spacing(self):
+        stop = threading.Event()
+        now, starts = [0.0], []
+        clock_lock = threading.Lock()
+        def wait(delay):
+            with clock_lock:
+                now[0] += delay
+        gate = RequestGate(stop, clock=lambda: now[0], wait=wait)
+        def worker():
+            for _ in range(10):
+                started = gate.acquire()
+                with clock_lock:
+                    starts.append(started)
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads: t.start()
+        for t in threads: t.join(2)
+        self.assertEqual(len(starts), 20)
+        self.assertTrue(all(b-a >= 1 for a,b in zip(sorted(starts), sorted(starts)[1:])))
+
+    def test_cooldown_from_one_worker_blocks_another(self):
+        now, waits = [0.0], []
+        def wait(delay):
+            waits.append(delay)
+            now[0] += delay
+        gate = RequestGate(threading.Event(), clock=lambda: now[0], wait=wait)
+        thread = threading.Thread(target=lambda: gate.cooldown(60))
+        thread.start()
+        thread.join()
+        gate.acquire()
+        self.assertEqual(waits, [60])
+
+    def test_cooldown_extension_is_reread_after_wait(self):
+        now, waits = [0.0], []
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                # Another worker extends the deadline during this wait.
+                extender = threading.Thread(target=lambda: gate.cooldown(120))
+                extender.start()
+                extender.join(1)
+                self.assertFalse(extender.is_alive())
+            now[0] += delay
+        gate = RequestGate(threading.Event(), clock=lambda: now[0], wait=wait)
+        gate.cooldown(60)
+        self.assertEqual(gate.acquire(), 120)
+        self.assertEqual(waits, [60, 60])
+
+    def test_cancel_wakes_cooldown(self):
+        stop, waiting = threading.Event(), threading.Event()
+        def wait(delay):
+            waiting.set()
+            return stop.wait(delay)
+        gate = RequestGate(stop, wait=wait)
+        gate.cooldown(240)
+        errors = []
+        def worker():
+            try: gate.acquire()
+            except DownloadError as error: errors.append(error)
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(waiting.wait(1))
+        stop.set()
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
 
 if __name__ == '__main__':
     unittest.main()
